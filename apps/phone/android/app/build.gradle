@@ -126,6 +126,9 @@ dependencies {
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation "androidx.work:work-runtime:2.9.0"
+    // WorkManager's public API returns Guava's ListenableFuture. It used to arrive transitively; with the current dependency set it
+    // does not, so the class is declared here (the Android flavour of Guava, from Maven Central).
+    implementation "com.google.guava:guava:33.4.8-android"
     implementation "com.google.android.gms:play-services-auth:21.3.0"
     // Browser engine for per-account sign-in sessions. Pinned exactly: GeckoView makes no compatibility promise between builds.
     // arm64 only (every current phone); the x86_64 emulator used by the release smoke test never opens the browser.
