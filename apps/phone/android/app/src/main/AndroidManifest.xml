@@ -51,6 +51,13 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths"></meta-data>
         </provider>
+        <!-- Account browser (GeckoView). Not exported: only this app can open it. -->
+        <activity
+            android:name=".UltronBrowserActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode|density|fontScale"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
         <service android:name=".UltronVoiceService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
     </application>
 

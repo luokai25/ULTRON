@@ -13,6 +13,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(UltronGoogleAuthPlugin.class);
         registerPlugin(UltronWebRenderPlugin.class);
         registerPlugin(UltronDownloadsPlugin.class);
+        registerPlugin(UltronBrowserPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }
