@@ -94,3 +94,14 @@ test("the engine version is pinned exactly and only comes from Mozilla's reposit
   assert.doesNotMatch(app, /geckoview[^"\n]*:\+|geckoview[^"\n]*:\[|geckoview[^"\n]*latest/i);
   assert.match(root, /url 'https:\/\/maven\.mozilla\.org\/maven2\/'/); assert.match(root, /includeGroupByRegex 'org\\\\\.mozilla\.\*'/);
 });
+
+test("the web layer and the native plugin agree on the plugin name and the methods", () => {
+  const ts = read("src/browser/browser-native.ts");
+  const name = /@CapacitorPlugin\(name = "(\w+)"\)/.exec(plugin)?.[1];
+  assert.equal(name, "UltronBrowser");
+  assert.match(ts, new RegExp(`registerPlugin<BrowserNative>\\("${name}"\\)`));
+  for (const method of ["isAvailable", "open", "wipe"]) {
+    assert.match(ts, new RegExp(`${method}\\(`), `${method} is declared for the web layer`);
+    assert.match(plugin, new RegExp(`@PluginMethod\\s+public void ${method}\\(PluginCall call\\)`), `${method} exists in the plugin`);
+  }
+});

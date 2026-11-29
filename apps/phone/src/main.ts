@@ -61,6 +61,9 @@ import { gatherToolContext, sourcesFooter, type ToolContext } from "./connectors
 import { loopContext, runToolLoop } from "./connectors/agent-loop";
 import { mountConnectorSettings } from "./connectors/settings-ui";
 import { mountAppsGrid } from "./connectors/apps-ui";
+import { mountBrowserAccounts } from "./browser/accounts-ui";
+import { BrowserAccountsController } from "./browser/controller";
+import { nativeBrowser } from "./browser/browser-native";
 import { buildToolAwareness } from "./connectors/awareness";
 import { askBrowserAccess, browserAccess } from "./connectors/browser-access";
 import type { LocalRoute as ProductsLocalRoute } from "./products/models";
@@ -4521,6 +4524,13 @@ const connectorHost = { checkWithUltron: checkConnectedAppsWithUltron, openProdu
 mountConnectorSettings(req<HTMLElement>("#connectors-settings"), composioManager, connectorHost);
 mountConnectorSettings(req<HTMLElement>("#composio-panel-card"), composioManager, connectorHost, "panel");
 mountAppsGrid(req<HTMLElement>("#composio-apps-grid"), composioManager, { openUrl: (url) => { void Browser.open({ url }); }, askUltron: (prompt) => { hideFeatureScreens(); setActiveNavigation(navChatButton); promptEl.value = prompt; autosize(); promptEl.focus(); } });
+// Accounts the owner signs in to inside Ultron's own browser (one separate space per account). Only the list lives here;
+// sign-in data stays inside the browser engine on the phone.
+const browserAccounts = new BrowserAccountsController({
+  native: nativeBrowser,
+  store: { read: () => readJson<unknown>("ultron.browser.accounts.v1", []), write: (accounts) => writeJson("ultron.browser.accounts.v1", accounts) },
+});
+void mountBrowserAccounts(req<HTMLElement>("#browser-accounts"), browserAccounts);
 
 // AI Digital Products: loaded on first use so the wizard, PDF and EPUB code stay out of the startup bundle.
 type ProductsController = { open: (options?: { topic?: string; autostart?: boolean }) => void; resume: (id: string) => Promise<void> };
