@@ -7,7 +7,49 @@ import { IMPORTED_PROVIDERS } from "./free-catalog.generated";
  * is native HTTP on Android and fetch in a development browser.
  */
 export type DirectProviderId = string;
-export type ChatMessage = { role: "system" | "user" | "assistant"; content: string };
+/** `images` are the owner's pictures as data URLs; they are only ever sent to a model that can see them. */
+export type ChatMessage = { role: "system" | "user" | "assistant"; content: string; images?: string[] };
+
+export const MAX_IMAGES_PER_MESSAGE = 4;
+/** About 1 MB of picture once decoded. The app already limits attachments, this is the last line of defence. */
+export const MAX_IMAGE_DATA_URL_CHARS = 1_400_000;
+const IMAGE_DATA_URL = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/;
+
+/** Accepts only raster pictures held as base64 data. SVG, HTML and remote addresses are never treated as pictures. */
+export function parseImageDataUrl(url: unknown): { mime: string; data: string } | null {
+  if (typeof url !== "string" || url.length > MAX_IMAGE_DATA_URL_CHARS) return null;
+  const match = IMAGE_DATA_URL.exec(url);
+  return match ? { mime: match[1] as string, data: match[2] as string } : null;
+}
+
+/** Said to a model that cannot see pictures, so it admits that instead of inventing what the picture shows. */
+export const IMAGE_NOT_SHOWN_NOTE = "[A picture was attached, but this model cannot see pictures, so it was not sent. Say that you cannot see it instead of guessing what it shows.]";
+
+function userPictures(message: ChatMessage): Array<{ url: string; mime: string; data: string }> {
+  if (message.role !== "user" || !Array.isArray(message.images)) return [];
+  const out: Array<{ url: string; mime: string; data: string }> = [];
+  for (const url of message.images) {
+    const parsed = parseImageDataUrl(url);
+    if (parsed) out.push({ url, ...parsed });
+    if (out.length >= MAX_IMAGES_PER_MESSAGE) break;
+  }
+  return out;
+}
+
+type OpenAiPart = { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
+
+/** The message list in OpenAI shape. The app's own `images` field is never passed on: pictures become image parts, or a note. */
+export function openAiMessages(messages: ChatMessage[], canSeeImages: boolean): Array<{ role: string; content: string | OpenAiPart[] }> {
+  return messages.map((message) => {
+    const pictures = userPictures(message);
+    if (!pictures.length) return { role: message.role, content: message.content };
+    if (!canSeeImages) return { role: message.role, content: (message.content.trim() ? message.content + "\n\n" : "") + IMAGE_NOT_SHOWN_NOTE };
+    const parts: OpenAiPart[] = [];
+    if (message.content.trim()) parts.push({ type: "text", text: message.content });
+    for (const picture of pictures) parts.push({ type: "image_url", image_url: { url: picture.url } });
+    return { role: message.role, content: parts };
+  });
+}
 
 export type ProviderRequest = { url: string; method: "GET" | "POST"; headers: Record<string, string>; body?: string };
 /** `body` holds the response text for plain requests and the error text for failed streams; it is empty for a successful stream. */
@@ -182,22 +224,33 @@ export function buildModelsRequest(provider: DirectProviderId, apiKey: string): 
   return { url: config.modelsUrl, method: "GET", headers: { ...authHeaders(config, apiKey), Accept: "application/json", ...(config.headers ?? {}) } };
 }
 
+type GeminiPart = { text: string } | { inlineData: { mimeType: string; data: string } };
+
 /** Gemini wants system text separately and strictly "user"/"model" turns; consecutive turns of one role are merged. */
-export function toGeminiContents(messages: ChatMessage[]): { systemInstruction?: { parts: Array<{ text: string }> }; contents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }> } {
+export function toGeminiContents(messages: ChatMessage[], canSeeImages = false): { systemInstruction?: { parts: Array<{ text: string }> }; contents: Array<{ role: "user" | "model"; parts: GeminiPart[] }> } {
   const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
-  const contents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }> = [];
+  const contents: Array<{ role: "user" | "model"; parts: GeminiPart[] }> = [];
   for (const message of messages) {
-    if (message.role === "system" || !message.content.trim()) continue;
+    if (message.role === "system") continue;
+    const pictures = userPictures(message);
+    const text = pictures.length && !canSeeImages ? (message.content.trim() ? message.content + "\n\n" : "") + IMAGE_NOT_SHOWN_NOTE : message.content;
     const role = message.role === "assistant" ? "model" : "user";
+    const textPart: GeminiPart[] = text.trim() ? [{ text }] : [];
+    const pictureParts: GeminiPart[] = canSeeImages ? pictures.map((p) => ({ inlineData: { mimeType: p.mime, data: p.data } })) : [];
+    if (!textPart.length && !pictureParts.length) continue;
     const last = contents[contents.length - 1];
-    if (last && last.role === role) last.parts[0]!.text += "\n\n" + message.content;
-    else contents.push({ role, parts: [{ text: message.content }] });
+    if (last && last.role === role) {
+      const first = last.parts[0];
+      if (textPart.length && first && "text" in first) first.text += "\n\n" + text;
+      else if (textPart.length) last.parts.unshift(...textPart);
+      last.parts.push(...pictureParts);
+    } else contents.push({ role, parts: [...textPart, ...pictureParts] });
   }
   if (!contents.length || contents[0]!.role !== "user") contents.unshift({ role: "user", parts: [{ text: system ? "Begin." : "Hello." }] });
   return { ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}), contents };
 }
 
-export type ChatParams = { model: string; messages: ChatMessage[]; maxTokens: number; temperature: number };
+export type ChatParams = { model: string; messages: ChatMessage[]; maxTokens: number; temperature: number; /** Whether this model can see pictures. Without it, pictures are never sent. */ canSeeImages?: boolean };
 
 export function buildChatRequest(provider: DirectProviderId, apiKey: string, params: ChatParams): ProviderRequest {
   const config = providerConfig(provider);
@@ -209,7 +262,7 @@ export function buildChatRequest(provider: DirectProviderId, apiKey: string, par
       url: config.chatUrl.replace("{model}", params.model),
       method: "POST",
       headers: { ...authHeaders(config, apiKey), "Content-Type": "application/json", Accept: "text/event-stream", ...(config.headers ?? {}) },
-      body: JSON.stringify({ ...toGeminiContents(params.messages), generationConfig: { maxOutputTokens: maxTokens, temperature } }),
+      body: JSON.stringify({ ...toGeminiContents(params.messages, params.canSeeImages === true), generationConfig: { maxOutputTokens: maxTokens, temperature } }),
     };
   }
   return {
@@ -221,7 +274,7 @@ export function buildChatRequest(provider: DirectProviderId, apiKey: string, par
       Accept: "text/event-stream, application/json",
       ...(config.headers ?? {}),
     },
-    body: JSON.stringify({ model: params.model, messages: params.messages, stream: true, max_tokens: maxTokens, temperature }),
+    body: JSON.stringify({ model: params.model, messages: openAiMessages(params.messages, params.canSeeImages === true), stream: true, max_tokens: maxTokens, temperature }),
   };
 }
 

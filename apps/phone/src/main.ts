@@ -3632,23 +3632,29 @@ async function providerModelReply(convo: Conversation, externalSignal: AbortSign
     const cloudMaxTokens = profile.tier === "critical" || profile.tier === "deep" ? 4096 : profile.tier === "standard" ? 2048 : 1024;
     const history = budgetConversation(convo.messages, profile.contextMessages, profile.contextTokens * 2, profile.contextChars);
     const basePrompt = buildCapabilityPrompt(goal, "ULTRON cloud provider", executionLedger, checkpoint ?? convo.cognitiveCheckpoint);
-    const messages: Array<{ role: Role | "system"; content: string }> = [
+    // Only the latest message from the owner carries its pictures; earlier ones get a note so they are not re-sent every turn.
+    const lastUserIndex = history.map((item) => item.role).lastIndexOf("user");
+    const messages: Array<{ role: Role | "system"; content: string; images?: string[] }> = [
       { role: "system", content: usePrometheus ? basePrompt + "\n\n" + LOCAL_AGENT_SYSTEM_PROMPT : basePrompt },
-      ...history.map((item) => {
+      ...history.map((item, index) => {
         if (item.role !== "user" || !item.attachments?.length) return { role: item.role, content: item.content };
         const extracted = item.attachments
           .filter((attachment) => attachment.text?.trim())
           .map((attachment) => "\n\n[Attached file: " + attachment.name + "]\n" + attachment.text)
           .join("");
-        const imageNotes = item.attachments
-          .filter((attachment) => attachment.dataUrl)
-          .map((attachment) => "\n\n[Image attached: " + attachment.name + ". This text-only provider request cannot transmit the image bytes yet.]")
+        const pictures = item.attachments.filter((attachment) => attachment.dataUrl);
+        const showNow = index === lastUserIndex;
+        const imageNotes = pictures
+          .map((attachment) => showNow
+            ? "\n\n[Image attached: " + attachment.name + "]"
+            : "\n\n[An image named " + attachment.name + " was attached earlier in this conversation and is not shown again.]")
           .join("");
         const unavailable = item.attachments
           .filter((attachment) => !attachment.text && !attachment.dataUrl)
           .map((attachment) => "\n\n[Attached file: " + attachment.name + ". Its contents were not extracted on this device.]")
           .join("");
-        return { role: item.role, content: item.content + extracted + imageNotes + unavailable };
+        const images = showNow ? pictures.map((attachment) => attachment.dataUrl as string) : [];
+        return { role: item.role, content: item.content + extracted + imageNotes + unavailable, ...(images.length ? { images } : {}) };
       }),
     ];
     if (!usePrometheus) {

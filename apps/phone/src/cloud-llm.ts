@@ -1,11 +1,12 @@
 import { RuntimeCache } from "./runtime-cache";
 import { DIRECT_PROVIDERS, ProviderHttpError, streamProviderChat, verifyProviderKey } from "./provider-adapters";
 import { defaultProviderTransport } from "./provider-transport";
-import { automaticModels, catalogModel, freeModel } from "./model-eligibility";
+import { automaticModels, catalogModel, freeModel, supportsImages, visionFirst } from "./model-eligibility";
 import { limitsFor } from "./free-tier-limits";
 import { FREE_CATALOG_SOURCE } from "./free-catalog.generated";
 import { usageLedger } from "./usage-ledger";
 import { runCandidates } from "./candidate-loop";
+import { prepareCloudChatMessages, type CloudChatMessage } from "./cloud-messages";
 import { catalogScore, effectiveComplexity, type Effort } from "./model-effort";
 import {
   getLocalProviderKeyCandidates,
@@ -150,42 +151,11 @@ export async function getUltronFreeProviders(_refresh = false): Promise<CloudPro
   return { source: `Built in; chat endpoints and free-tier limits imported from ${FREE_CATALOG_SOURCE} (MIT) and each provider's documentation`, synced_at: "2026-11-15T00:00:00Z", providers };
 }
 
-const MAX_CLOUD_MESSAGE_CHARS = 22_000;
-const MAX_CLOUD_TOTAL_CHARS = 90_000;
-
-export function prepareCloudChatMessages(
-  messages: Array<{ role: "system" | "user" | "assistant"; content: string }>,
-): Array<{ role: "system" | "user" | "assistant"; content: string }> {
-  const normalized = messages
-    .filter((message) => ["system", "user", "assistant"].includes(message.role) && typeof message.content === "string" && message.content.trim())
-    .map((message) => {
-      const content = message.content.trim();
-      if (content.length <= MAX_CLOUD_MESSAGE_CHARS) return { role: message.role, content };
-      const marker = "\n\n[Earlier context shortened to fit ULTRON's request limits.]\n\n";
-      const head = Math.floor((MAX_CLOUD_MESSAGE_CHARS - marker.length) * 0.72);
-      const tail = MAX_CLOUD_MESSAGE_CHARS - marker.length - head;
-      return { role: message.role, content: content.slice(0, head) + marker + content.slice(-tail) };
-    });
-  let total = normalized.reduce((sum, message) => sum + message.content.length, 0);
-  while (total > MAX_CLOUD_TOTAL_CHARS && normalized.length > 2) {
-    const lastIndex = normalized.length - 1;
-    const removable = normalized.findIndex((message, index) => index > 0 && index < lastIndex && message.role === "assistant");
-    const index = removable >= 0 ? removable : 1;
-    const [removed] = normalized.splice(index, 1);
-    total -= removed?.content.length ?? 0;
-  }
-  if (total > MAX_CLOUD_TOTAL_CHARS && normalized.length >= 2) {
-    const system = normalized[0];
-    const latest = normalized[normalized.length - 1];
-    const systemBudget = Math.max(0, MAX_CLOUD_TOTAL_CHARS - (latest?.content.length ?? 0));
-    if (system) system.content = system.content.slice(-systemBudget);
-  }
-  return normalized;
-}
+export { prepareCloudChatMessages, type CloudChatMessage } from "./cloud-messages";
 
 export async function streamUltronBrainChat(
   modelId: string,
-  messages: Array<{ role: "system" | "user" | "assistant"; content: string }>,
+  messages: CloudChatMessage[],
   maxTokens: number,
   signal: AbortSignal,
   onToken: (token: string | null) => void,
@@ -203,6 +173,8 @@ export async function streamUltronBrainChat(
   if (!safeMessages.length || !safeMessages.some((message) => message.role === "user")) {
     throw new Error("ULTRON needs a non-empty user message before starting a cloud chat.");
   }
+  // A picture was attached: models that can see it go first, and each model is told whether it can, so none is shown bytes it cannot use.
+  const wantsVision = safeMessages.some((message) => (message.images?.length ?? 0) > 0);
   const complexity = effectiveComplexity(taskComplexity(safeMessages), effort);
   const providers = selectedProvider ? [selectedProvider] : [...SUPPORTED_PROVIDERS];
   const keyCounts = { connected: 0, models: 0 };
@@ -211,8 +183,9 @@ export async function streamUltronBrainChat(
     const keys = await getLocalProviderKeyCandidates(candidateProvider, selectedModel || undefined);
     keyCounts.connected += keys.length;
     return keys.flatMap((key) => {
-      const models = selectedModel ? [selectedModel] : automaticModels(candidateProvider, key.models, key.blocked_models)
-        .sort((x, y) => modelCapabilityScore(y, complexity) - modelCapabilityScore(x, complexity)).slice(0, 3);
+      const ranked = selectedModel ? [selectedModel] : automaticModels(candidateProvider, key.models, key.blocked_models)
+        .sort((x, y) => modelCapabilityScore(y, complexity) - modelCapabilityScore(x, complexity));
+      const models = selectedModel ? ranked : (wantsVision ? visionFirst(candidateProvider, ranked) : ranked).slice(0, 3);
       keyCounts.models += models.length;
       if (!selectedModel && !models.length) ineligible.add(PROVIDERS[candidateProvider] ?? candidateProvider);
       return models.map((model) => {
@@ -227,7 +200,9 @@ export async function streamUltronBrainChat(
   // Spread load: a key close to its estimated free-tier cap loses rank to fresher keys, and a key past its estimated
   // cap goes to the back as a last resort. The provider's own 429 still decides whether a key really is exhausted.
   const rank = (c: { score: number; used: number }): number => c.score - Math.min(c.used, 1) * 400;
+  const blind = (c: { provider: CloudProviderId; model: string }): number => (wantsVision && !supportsImages(c.provider, c.model) ? 1 : 0);
   const candidates = candidateGroups.flat().sort((a, b) =>
+    blind(a) - blind(b) ||
     Number(a.used >= 1) - Number(b.used >= 1) ||
     rank(b) - rank(a) || b.key.priority - a.key.priority ||
     Date.parse(a.key.last_used_at ?? "1970-01-01") - Date.parse(b.key.last_used_at ?? "1970-01-01"));
@@ -250,7 +225,7 @@ export async function streamUltronBrainChat(
   const transport = defaultProviderTransport();
   try {
     const outcome = await runCandidates(candidates, { signal, controller, onToken, promptChars: safeMessages.reduce((sum, m) => sum + m.content.length, 0) }, {
-      stream: (candidate, emit, abort) => streamProviderChat(candidate.provider, candidate.key.apiKey, { model: candidate.model, messages: safeMessages, maxTokens, temperature: 0.3 }, transport, emit, abort),
+      stream: (candidate, emit, abort) => streamProviderChat(candidate.provider, candidate.key.apiKey, { model: candidate.model, messages: safeMessages, maxTokens, temperature: 0.3, canSeeImages: supportsImages(candidate.provider, candidate.model) }, transport, emit, abort),
       record: (candidate, result) => recordLocalProviderKeyResult(candidate.provider, candidate.key.id, result),
       noteRequest: (id) => usageLedger.noteRequest(id), noteTokens: (id, tokens) => usageLedger.noteTokens(id, tokens),
       providerName: (provider) => PROVIDERS[provider as keyof typeof PROVIDERS] ?? provider,

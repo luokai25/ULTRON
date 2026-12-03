@@ -54,3 +54,17 @@ export function automaticModels(provider: EligibilityProvider, models: string[],
   const now = Date.now();
   return models.filter((id) => !NON_CHAT_MODEL.test(id) && freeModel(provider, id) && Date.parse(blocked?.[id] ?? "1970-01-01") <= now);
 }
+
+/** Models whose names say they read pictures, for models the free catalogue does not list. */
+const VISION_NAME = /vision|(^|[-_/.:])vl([-_/.:]|$)|llava|pixtral|molmo|minicpm-v|glm-\d+(\.\d+)?v|gemini|gpt-4o|gpt-4\.1|llama-?4|qwen.*-vl/i;
+
+/** Whether a model can look at a picture. The catalogue's own flag wins when the model is listed. */
+export function supportsImages(provider: EligibilityProvider, id: string): boolean {
+  const listed = catalogModel(provider, id);
+  return listed ? Boolean(listed.vision) : VISION_NAME.test(id);
+}
+
+/** Puts the models that can see pictures first, keeping the order of the rest. */
+export function visionFirst<T extends string>(provider: EligibilityProvider, models: readonly T[]): T[] {
+  return [...models.filter((m) => supportsImages(provider, m)), ...models.filter((m) => !supportsImages(provider, m))];
+}
