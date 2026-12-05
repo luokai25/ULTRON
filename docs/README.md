@@ -5,6 +5,7 @@
 | [Architecture](architecture.md) | How the on-device app is put together |
 | [Local-only migration](LOCAL_ONLY_MIGRATION.md) | What moved on-device, the free-tier router and plugin design |
 | [Screen coverage](ULTRON-SCREEN-COVERAGE.md) | Canonical client screen and state inventory |
+| [The activity box](ULTRON-ACTIVITY.md) | The live, tap-to-open list of what Ultron is doing, kept with the message |
 | [Pictures in chat](ULTRON-PICTURES.md) | How attached pictures reach models that can see them, and what happens when none can |
 | [Accounts & Browser](ULTRON-BROWSER.md) | Sign in to several accounts inside Ultron, each kept separate; what Ultron can and cannot see |
 | [Dropbox storage and the chat player](ULTRON-STORAGE.md) | Where Ultron keeps files, how songs and videos play in chat, and how to download or save |

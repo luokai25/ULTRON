@@ -61,6 +61,9 @@ import { gatherToolContext, sourcesFooter, type ToolContext } from "./connectors
 import { loopContext, runToolLoop } from "./connectors/agent-loop";
 import { mountConnectorSettings } from "./connectors/settings-ui";
 import { mountAppsGrid } from "./connectors/apps-ui";
+import { ActivityLog, type ActivityEntry } from "./activity/timeline";
+import { mountActivity } from "./activity/activity-ui";
+import { activityStatusFeed } from "./activity/status-feed";
 import { mountBrowserAccounts } from "./browser/accounts-ui";
 import { BrowserAccountsController } from "./browser/controller";
 import { nativeBrowser } from "./browser/browser-native";
@@ -78,7 +81,7 @@ type WorkspaceTask = { id: string; agent_id: string; message: string; status: st
 type WorkspaceAgent = { id: string; name: string; persona: string; enabled: boolean; tools: string[] };
 type ToolCall = { connector: string; action: string; ok: boolean; latency_ms?: number; detail?: string; approval_required?: boolean; approval_id?: string; artifact?: ArtifactCard };
 type ChatAttachment = { id: string; name: string; type: string; size: number; text?: string; dataUrl?: string };
-type Message = { id?: string; sequenceNo?: number; role: Role; content: string; thought?: string; media?: MediaItem[]; attachments?: ChatAttachment[]; tools?: ToolCall[]; learningFeedback?: "helpful" | "not_helpful" };
+type Message = { id?: string; sequenceNo?: number; role: Role; content: string; thought?: string; /** What Ultron did this turn (tool steps), shown as the activity box and kept with the message. */ activity?: ActivityEntry[]; media?: MediaItem[]; attachments?: ChatAttachment[]; tools?: ToolCall[]; learningFeedback?: "helpful" | "not_helpful" };
 type Conversation = {
   id: string;
   title: string;
@@ -1579,6 +1582,14 @@ function finishUserNode(root: HTMLElement, message: Message): void {
 }
 
 function finishAssistantNode(root: HTMLElement, message: Message): void {
+  // A saved reply shows what was done (tool steps) as the same box; a reply still on screen keeps its live box so open rows stay open.
+  if (message.activity?.length && !root.querySelector(".activity-host")) {
+    const host = document.createElement("div");
+    host.className = "activity-host";
+    const bodyEl = root.querySelector(".body");
+    if (bodyEl) root.insertBefore(host, bodyEl); else root.append(host);
+    mountActivity(host, ActivityLog.from(message.activity));
+  }
   // The model's thought (collapsed, tap to read) and any generated pictures or videos belong to the reply body.
   const replyBody = root.querySelector<HTMLElement>(".body");
   if (replyBody) {
@@ -2729,6 +2740,14 @@ async function submitTurn(raw: string): Promise<void> {
   dots.innerHTML = "<i></i><i></i><i></i>";
   reply.body.appendChild(dots);
   messagesEl.appendChild(reply.root);
+  // The activity box sits above the body (the body is cleared when the answer is written) and updates live while tools run.
+  const activity = new ActivityLog();
+  const activityHost = document.createElement("div");
+  activityHost.className = "activity-host";
+  activityHost.dataset.live = "1";
+  reply.root.insertBefore(activityHost, reply.body);
+  mountActivity(activityHost, activity);
+  const activityFeed = activityStatusFeed(activity);
   activeReplyBody = reply.body;
   scrollToEnd();
   syncRender();
@@ -2740,12 +2759,14 @@ async function submitTurn(raw: string): Promise<void> {
     toolContext = await gatherToolContext(text, convo.messages.slice(-7, -1).filter((m) => m.role === "user" || m.role === "assistant").map((m) => ({ role: m.role as "user" | "assistant", content: m.content.slice(0, 700) })), {
       http: toolHttp, parse: browserParse, renderer: webRenderer, composio: composioManager, complete: toolComplete, approve: askApproval, signal: turnController.signal,
       webEnabled: composioManager.getSettings().webInChat, browserAccess, askBrowserAccess,
-      status: (label) => renderLiveEvent(reply.body, { type: "thinking", stage: "tools", label }),
+      status: (label) => { activityFeed.say(label); renderLiveEvent(reply.body, { type: "thinking", stage: "tools", label }); },
     });
   } catch (error) {
     if (turnController.signal.aborted) toolContext = { context: "", sources: [], usedWeb: false, usedConnectors: false };
     else console.error("[ULTRON chat tools]", error);
   }
+  // Whatever step was still open is finished here; pressing Stop ends it as stopped.
+  if (turnController.signal.aborted) activity.finishAll("Stopped by you."); else activityFeed.end();
   if (toolContext.context) {
     requestText += toolContext.context;
     nativeRequestText += toolContext.context;
@@ -3031,6 +3052,7 @@ async function submitTurn(raw: string): Promise<void> {
   message.content = result.content;
   if (thoughtText) message.thought = thoughtText;
   if (toolContext.media?.length) message.media = toolContext.media;
+  if (activity.entries().length) message.activity = activity.toJSON();
   if (result.tool_calls?.length) message.tools = result.tool_calls.map((t) => ({ connector: t.connector, action: t.action, ok: t.ok, latency_ms: t.latency_ms, detail: t.detail, approval_required: t.approval_required, approval_id: t.approval_id, artifact: t.artifact }));
   convo.messages.push(message);
   convo.updatedAt = Date.now();
