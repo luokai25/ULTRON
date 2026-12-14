@@ -16,8 +16,8 @@ import org.mozilla.geckoview.WebExtension;
  * The link between the app and the page-control extension that is built into it (assets/ultron-agent).
  *
  * Only that one extension is ever loaded, from the app's own files. Its content script opens a named channel to the app; this
- * class accepts that channel only from our own extension, in the top page, on an ordinary web address, and cuts off anything
- * else. Commands go out one at a time from a FIXED list, each rebuilt from known fields only, each with a time limit, and only
+ * class accepts that channel only from our own extension's content script, on an ordinary web address, and cuts off anything
+ * else. The script is injected into the top page only (all_frames is false in its manifest), so frames inside a page never get one. Commands go out one at a time from a FIXED list, each rebuilt from known fields only, each with a time limit, and only
  * while the browser panel is on screen. Replies are handed straight back to the caller; nothing is stored or logged here.
  *
  * Everything runs on the main thread.
@@ -181,7 +181,6 @@ final class UltronBrowserAgent {
                 && sender.webExtension != null
                 && EXTENSION_ID.equals(sender.webExtension.id)
                 && sender.environmentType == WebExtension.MessageSender.ENV_TYPE_CONTENT_SCRIPT
-                && sender.isTopLevel
                 && UltronBrowserRuntime.isWebUrl(sender.url);
             if (!ours || !visible) {
                 incoming.disconnect();

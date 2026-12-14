@@ -125,9 +125,11 @@ test("only the extension built into the app is installed, from the app's own fil
   assert.match(read("android/app/src/main/assets/ultron-agent/manifest.json"), /"id":\s*"page-agent@ultron\.app"/, "the id in the app and in the manifest agree");
 });
 
-test("a connection from a page is only accepted from our own extension's content script in the top page of an allowed web address", () => {
+test("a connection is only accepted from our own extension's content script on a web address, and the script only runs in the top page", () => {
   const a = code(agent);
-  assert.match(a, /ENV_TYPE_CONTENT_SCRIPT/); assert.match(a, /isTopLevel/);
+  assert.match(a, /ENV_TYPE_CONTENT_SCRIPT/);
+  const manifest = JSON.parse(read("android/app/src/main/assets/ultron-agent/manifest.json"));
+  for (const cs of manifest.content_scripts) assert.ok(cs.all_frames === false && !cs.match_about_blank, "never injected into frames inside a page");
   assert.match(a, /EXTENSION_ID\.equals\(/); assert.match(a, /isWebUrl\(/);
   assert.match(a, /incoming\.disconnect\(\)/, "anything else is cut off");
   assert.match(a, /onMessage\(/); assert.match(a, /return GeckoResult\.fromValue\(null\)|return null;/, "one-off messages from pages get no answer");
