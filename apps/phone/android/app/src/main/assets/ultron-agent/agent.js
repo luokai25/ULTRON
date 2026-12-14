@@ -1,0 +1,284 @@
+/*
+ * Ultron page agent (content script, built into the app).
+ *
+ * Answers a FIXED list of commands from the app: snapshot, click, type, select, scroll, wait, read. Nothing here is reachable
+ * from the page: it is an isolated content script, it registers no page-visible functions, and it only answers messages sent
+ * by this extension itself. It never reads cookies, storage or the network, and it never reports the value of a password,
+ * code or card field. Whether an action is allowed is decided by the app (the safety policy), not here, except that protected
+ * fields are always refused.
+ */
+(function (root) {
+  "use strict";
+
+  var LIMITS = { maxElements: 150, maxName: 80, maxText: 4000, maxRead: 6000, maxType: 2000, maxWaitMs: 10000 };
+  var PROTECTED_WORDS = /pass(word|code|phrase)|one[\s_-]?time|\botp\b|2fa|two[\s_-]?factor|verification[\s_-]?code|security[\s_-]?code|card[\s_-]?(number|no)|cvv|cvc|cvn|credit[\s_-]?card|\bpin\b|\bssn\b|social[\s_-]?security/i;
+  var INTERACTIVE = 'a[href],button,input,select,textarea,[contenteditable="true"],[contenteditable=""],[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="option"],[role="textbox"],[role="combobox"]';
+  var SKIP_TEXT = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, TEXTAREA: 1, INPUT: 1, SELECT: 1, OPTION: 1, SVG: 1, IFRAME: 1 };
+
+  function createAgent(win) {
+    var doc = win.document;
+    var idOf = new WeakMap();
+    var byId = new Map();
+    var counter = 0;
+
+    function attr(el, n) { var v = el.getAttribute ? el.getAttribute(n) : null; return v == null ? "" : String(v); }
+    function tag(el) { return String(el.tagName || "").toUpperCase(); }
+    function clip(s, n) { s = String(s == null ? "" : s).replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n) : s; }
+
+    function styleOf(el) {
+      try { if (typeof win.getComputedStyle === "function") { var cs = win.getComputedStyle(el); if (cs && cs.display !== undefined) return cs; } } catch (e) { /* fall through */ }
+      return null;
+    }
+    function inlineHidden(el) {
+      var s = attr(el, "style").toLowerCase().replace(/\s+/g, "");
+      return s.indexOf("display:none") >= 0 || s.indexOf("visibility:hidden") >= 0;
+    }
+    function hiddenSelf(el) {
+      if (el.hasAttribute && el.hasAttribute("hidden")) return true;
+      if (attr(el, "aria-hidden") === "true") return true;
+      if (tag(el) === "INPUT" && attr(el, "type").toLowerCase() === "hidden") return true;
+      var cs = styleOf(el);
+      if (cs) return cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse";
+      return inlineHidden(el);
+    }
+    function isVisible(el) {
+      for (var n = el; n && n.nodeType === 1; n = n.parentNode) { if (hiddenSelf(n)) return false; }
+      return true;
+    }
+
+    function labelText(el) {
+      var id = attr(el, "id"), out = "";
+      if (id && doc.querySelectorAll) {
+        var labels = doc.querySelectorAll("label");
+        for (var i = 0; i < labels.length; i++) { if (attr(labels[i], "for") === id) out += " " + (labels[i].textContent || ""); }
+      }
+      var wrap = el.closest ? el.closest("label") : null;
+      if (wrap) out += " " + (wrap.textContent || "");
+      return out;
+    }
+
+    function isProtected(el) {
+      var t = tag(el);
+      if (t !== "INPUT" && t !== "TEXTAREA" && attr(el, "contenteditable") === "" && attr(el, "role") !== "textbox") return false;
+      if (t !== "INPUT" && t !== "TEXTAREA" && !(el.hasAttribute && el.hasAttribute("contenteditable")) && attr(el, "role") !== "textbox") return false;
+      if (attr(el, "type").toLowerCase() === "password") return true;
+      var ac = attr(el, "autocomplete").toLowerCase();
+      if (/(^|\s)(current-password|new-password|one-time-code)(\s|$)/.test(ac) || /(^|\s)cc-/.test(ac)) return true;
+      var cs = styleOf(el);
+      if (cs && cs.webkitTextSecurity && cs.webkitTextSecurity !== "none") return true;
+      var hints = [attr(el, "name"), attr(el, "id"), attr(el, "placeholder"), attr(el, "aria-label"), attr(el, "title"), labelText(el)].join(" ");
+      return PROTECTED_WORDS.test(hints);
+    }
+
+    function roleOf(el) {
+      var r = attr(el, "role"); if (r) return r;
+      var t = tag(el), ty = attr(el, "type").toLowerCase();
+      if (t === "A") return "link";
+      if (t === "BUTTON") return "button";
+      if (t === "SELECT") return "select";
+      if (t === "TEXTAREA") return "textbox";
+      if (t === "INPUT") {
+        if (ty === "checkbox") return "checkbox";
+        if (ty === "radio") return "radio";
+        if (ty === "submit" || ty === "button" || ty === "reset" || ty === "image") return "button";
+        return "textbox";
+      }
+      return "textbox";
+    }
+
+    function nameOf(el) {
+      var n = attr(el, "aria-label") || clip(labelText(el), 200) || "";
+      if (!n && tag(el) !== "INPUT" && tag(el) !== "TEXTAREA" && tag(el) !== "SELECT") n = clip(el.textContent, 200);
+      if (!n) n = attr(el, "placeholder") || attr(el, "title") || attr(el, "alt");
+      if (!n && tag(el) === "INPUT") { var ty = attr(el, "type").toLowerCase(); if (ty === "submit" || ty === "button" || ty === "reset") n = attr(el, "value"); }
+      if (!n) n = attr(el, "name") || attr(el, "id");
+      return clip(n, LIMITS.maxName);
+    }
+
+    function isDisabled(el) { return !!(el.hasAttribute && (el.hasAttribute("disabled") || attr(el, "aria-disabled") === "true")); }
+
+    function idFor(el) {
+      var id = idOf.get(el);
+      if (!id) { id = "e" + (++counter); idOf.set(el, id); }
+      byId.set(id, el);
+      return id;
+    }
+
+    function pageText(cap) {
+      var out = [], len = 0, truncated = false;
+      (function walk(node) {
+        if (truncated) return;
+        for (var c = node.firstChild; c; c = c.nextSibling) {
+          if (truncated) return;
+          if (c.nodeType === 3) {
+            var s = clip(c.nodeValue, cap);
+            if (s) { out.push(s); len += s.length + 1; if (len > cap) { truncated = true; return; } }
+          } else if (c.nodeType === 1 && !SKIP_TEXT[tag(c)] && !hiddenSelf(c)) {
+            walk(c);
+          }
+        }
+      })(doc.body || doc.documentElement);
+      var text = out.join(" ");
+      if (text.length > cap) { text = text.slice(0, cap); truncated = true; }
+      return { text: text, truncated: truncated };
+    }
+
+    function pageUrl() {
+      var href = "";
+      try { href = String(win.location && win.location.href || ""); } catch (e) { href = ""; }
+      return href.split("#")[0].split("?")[0];
+    }
+
+    function snapshot() {
+      var nodes = doc.querySelectorAll(INTERACTIVE), elements = [], truncated = false;
+      byId.forEach(function (el, id) { if (!el.isConnected) byId.delete(id); });
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        if (!isVisible(el)) continue;
+        if (elements.length >= LIMITS.maxElements) { truncated = true; break; }
+        var state = [];
+        var prot = isProtected(el);
+        if (prot) state.push("protected");
+        if (isDisabled(el)) state.push("disabled");
+        if (el.checked === true || attr(el, "aria-checked") === "true") state.push("checked");
+        var item = { id: idFor(el), role: roleOf(el), name: nameOf(el), state: state };
+        if (!prot && (tag(el) === "INPUT" || tag(el) === "TEXTAREA" || tag(el) === "SELECT")) {
+          var ty = attr(el, "type").toLowerCase();
+          if (ty !== "checkbox" && ty !== "radio" && ty !== "submit" && ty !== "button" && ty !== "reset" && ty !== "image") {
+            var v = el.value; if (v != null && String(v) !== "") item.value = clip(v, LIMITS.maxName);
+          }
+        }
+        elements.push(item);
+      }
+      var pt = pageText(LIMITS.maxText);
+      var title = ""; try { title = clip(doc.title, 120); } catch (e) { title = ""; }
+      return { ok: true, source: "page", url: pageUrl(), title: title, elements: elements, text: pt.text, truncated: truncated || pt.truncated };
+    }
+
+    function target(msg) {
+      if (typeof msg.id !== "string" || !msg.id) return { err: "bad_arguments" };
+      var el = byId.get(msg.id);
+      if (!el || !el.isConnected) { byId.delete(msg.id); return { err: "unknown_id" }; }
+      return { el: el };
+    }
+    function fail(error) { return { ok: false, error: error }; }
+
+    function fire(el, type) { el.dispatchEvent(new win.Event(type, { bubbles: true })); }
+
+    function setValue(el, text) {
+      var t = tag(el);
+      var proto = t === "TEXTAREA" ? win.HTMLTextAreaElement && win.HTMLTextAreaElement.prototype : win.HTMLInputElement && win.HTMLInputElement.prototype;
+      var desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+      if (desc && desc.set) desc.set.call(el, text); else el.value = text;
+    }
+
+    function cmdClick(msg) {
+      var t = target(msg); if (t.err) return fail(t.err);
+      var el = t.el;
+      if (!isVisible(el)) return fail("not_visible");
+      if (isDisabled(el)) return fail("disabled");
+      if (typeof el.scrollIntoView === "function") { try { el.scrollIntoView({ block: "center" }); } catch (e) { /* ignore */ } }
+      el.click();
+      return { ok: true };
+    }
+
+    function cmdType(msg) {
+      var t = target(msg); if (t.err) return fail(t.err);
+      if (typeof msg.text !== "string") return fail("bad_arguments");
+      var el = t.el;
+      if (!isVisible(el)) return fail("not_visible");
+      if (isProtected(el)) return fail("protected_field");
+      if (isDisabled(el)) return fail("disabled");
+      var text = msg.text.slice(0, LIMITS.maxType), tg = tag(el);
+      if (tg === "INPUT" || tg === "TEXTAREA") {
+        var ty = attr(el, "type").toLowerCase();
+        if (ty === "checkbox" || ty === "radio" || ty === "submit" || ty === "button" || ty === "reset" || ty === "file" || ty === "image") return fail("not_a_text_field");
+        if (typeof el.focus === "function") el.focus();
+        setValue(el, text); fire(el, "input"); fire(el, "change");
+      } else if (el.isContentEditable === true || attr(el, "contenteditable") !== "" || el.hasAttribute("contenteditable")) {
+        if (typeof el.focus === "function") el.focus();
+        el.textContent = text; fire(el, "input");
+      } else return fail("not_a_text_field");
+      if (msg.submit === true) {
+        var form = el.closest ? el.closest("form") : null;
+        if (form && typeof form.requestSubmit === "function") form.requestSubmit();
+        else if (form && typeof form.submit === "function") form.submit();
+      }
+      return { ok: true };
+    }
+
+    function cmdSelect(msg) {
+      var t = target(msg); if (t.err) return fail(t.err);
+      if (typeof msg.value !== "string") return fail("bad_arguments");
+      var el = t.el;
+      if (tag(el) !== "SELECT") return fail("not_a_select");
+      if (!isVisible(el)) return fail("not_visible");
+      if (isDisabled(el)) return fail("disabled");
+      var opts = el.querySelectorAll("option"), want = msg.value, hit = null, i;
+      for (i = 0; i < opts.length && !hit; i++) { if (attr(opts[i], "value") === want) hit = opts[i]; }
+      for (i = 0; i < opts.length && !hit; i++) { if (clip(opts[i].textContent, 200).toLowerCase() === clip(want, 200).toLowerCase()) hit = opts[i]; }
+      if (!hit) return fail("no_such_option");
+      hit.selected = true;
+      fire(el, "input"); fire(el, "change");
+      return { ok: true };
+    }
+
+    function cmdScroll(msg) {
+      if (msg.to === "top") { win.scrollTo({ top: 0 }); return { ok: true }; }
+      if (msg.to === "bottom") {
+        var h = (doc.documentElement && doc.documentElement.scrollHeight) || (doc.body && doc.body.scrollHeight) || 1e6;
+        win.scrollTo({ top: h }); return { ok: true };
+      }
+      if (typeof msg.by === "number" && isFinite(msg.by)) { win.scrollBy({ top: Math.max(-5000, Math.min(5000, msg.by)) }); return { ok: true }; }
+      return fail("bad_arguments");
+    }
+
+    function cmdWait(msg) {
+      var ms = typeof msg.ms === "number" && isFinite(msg.ms) ? Math.max(0, Math.min(LIMITS.maxWaitMs, msg.ms)) : 1000;
+      var text = typeof msg.text === "string" && msg.text ? msg.text.toLowerCase() : "";
+      return new Promise(function (resolve) {
+        var start = Date.now();
+        (function poll() {
+          if (text && pageText(200000).text.toLowerCase().indexOf(text) >= 0) return resolve({ ok: true, found: true });
+          if (Date.now() - start >= ms) return resolve({ ok: true, found: !text });
+          setTimeout(poll, 25);
+        })();
+      });
+    }
+
+    function cmdRead(msg) {
+      if (msg.id === undefined) { var p = pageText(LIMITS.maxRead); return { ok: true, source: "page", text: p.text, truncated: p.truncated }; }
+      var t = target(msg); if (t.err) return fail(t.err);
+      var el = t.el;
+      if (!isVisible(el)) return fail("not_visible");
+      if (isProtected(el)) return fail("protected_field");
+      var tg = tag(el), text = (tg === "INPUT" || tg === "TEXTAREA" || tg === "SELECT") ? String(el.value == null ? "" : el.value) : String(el.textContent || "");
+      var s = clip(text, LIMITS.maxRead + 1);
+      return { ok: true, source: "page", text: s.slice(0, LIMITS.maxRead), truncated: s.length > LIMITS.maxRead };
+    }
+
+    var COMMANDS = { snapshot: snapshot, click: cmdClick, type: cmdType, select: cmdSelect, scroll: cmdScroll, wait: cmdWait, read: cmdRead };
+
+    function handle(msg) {
+      try {
+        if (!msg || typeof msg !== "object" || typeof msg.cmd !== "string") return Promise.resolve(fail("bad_arguments"));
+        if (!Object.prototype.hasOwnProperty.call(COMMANDS, msg.cmd)) return Promise.resolve(fail("unknown_command"));
+        return Promise.resolve(COMMANDS[msg.cmd](msg));
+      } catch (e) {
+        return Promise.resolve(fail("failed"));
+      }
+    }
+
+    return { handle: handle, limits: LIMITS };
+  }
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = { createAgent: createAgent };
+  } else if (root.browser && root.browser.runtime && root.browser.runtime.onMessage) {
+    var agent = createAgent(root);
+    root.browser.runtime.onMessage.addListener(function (msg, sender) {
+      if (!sender || sender.id !== root.browser.runtime.id) return undefined;
+      return agent.handle(msg);
+    });
+  }
+})(typeof globalThis !== "undefined" ? globalThis : this);
