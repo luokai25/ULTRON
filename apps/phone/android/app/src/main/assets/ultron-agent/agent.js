@@ -2,8 +2,8 @@
  * Ultron page agent (content script, built into the app).
  *
  * Answers a FIXED list of commands from the app: snapshot, click, type, select, scroll, wait, read. Nothing here is reachable
- * from the page: it is an isolated content script, it registers no page-visible functions, and it only answers messages sent
- * by this extension itself. It never reads cookies, storage or the network, and it never reports the value of a password,
+ * from the page: it is an isolated content script, it registers no page-visible functions, and it only answers the app over the
+ * native channel it opened itself. It never reads cookies, storage or the network, and it never reports the value of a password,
  * code or card field. Whether an action is allowed is decided by the app (the safety policy), not here, except that protected
  * fields are always refused.
  */
@@ -272,13 +272,23 @@
     return { handle: handle, limits: LIMITS };
   }
 
-  if (typeof module !== "undefined" && module.exports) {
-    module.exports = { createAgent: createAgent };
-  } else if (root.browser && root.browser.runtime && root.browser.runtime.onMessage) {
+  /*
+   * The channel to the app: one named native port opened by this script. Each request carries a number and the answer carries the
+   * same number. Requests without a numeric id are ignored. Nothing is exposed to the page.
+   */
+  function attach(root) {
     var agent = createAgent(root);
-    root.browser.runtime.onMessage.addListener(function (msg, sender) {
-      if (!sender || sender.id !== root.browser.runtime.id) return undefined;
-      return agent.handle(msg);
+    var port = root.browser.runtime.connectNative("ultronagent");
+    port.onMessage.addListener(function (msg) {
+      if (!msg || typeof msg !== "object" || typeof msg.id !== "number") return undefined;
+      return agent.handle(msg.command).then(function (result) { port.postMessage({ id: msg.id, result: result }); });
     });
+    return agent;
+  }
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = { createAgent: createAgent, attach: attach };
+  } else if (root.browser && root.browser.runtime && root.browser.runtime.connectNative) {
+    attach(root);
   }
 })(typeof globalThis !== "undefined" ? globalThis : this);

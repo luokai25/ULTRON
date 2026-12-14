@@ -9,7 +9,7 @@ const DIR = new URL("../android/app/src/main/assets/ultron-agent/", import.meta.
 const src = readFileSync(new URL("agent.js", DIR), "utf8");
 const mod = { exports: {} };
 new Function("module", "exports", src)(mod, mod.exports);
-const { createAgent } = mod.exports;
+const { createAgent, attach } = mod.exports;
 
 function page(html) {
   const { document, window } = parseHTML(`<!doctype html><html><body>${html}</body></html>`);
@@ -207,7 +207,7 @@ test("long pages and long names are cut, and the element list is capped", async 
 test("the built-in extension is declared narrowly: web pages only, no permissions, nothing a page can reach", () => {
   const m = JSON.parse(readFileSync(new URL("manifest.json", DIR), "utf8"));
   assert.equal(m.manifest_version, 2);
-  assert.deepEqual(m.permissions ?? [], []);
+  assert.deepEqual([...(m.permissions ?? [])].sort(), ["geckoViewAddons", "nativeMessaging", "nativeMessagingFromContent"], "only what is needed to talk to the app");
   assert.equal(m.web_accessible_resources, undefined);
   assert.equal(m.externally_connectable, undefined);
   for (const cs of m.content_scripts) {
@@ -216,5 +216,21 @@ test("the built-in extension is declared narrowly: web pages only, no permission
     assert.equal(cs.all_frames ?? false, false);
   }
   const code = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-  assert.doesNotMatch(code, /wrappedJSObject|exportFunction|cloneInto|eval\(|new Function|fetch\(|XMLHttpRequest|sendNativeMessage|document\.cookie|localStorage|sessionStorage/);
+  assert.doesNotMatch(code, /wrappedJSObject|exportFunction|cloneInto|eval\(|new Function|fetch\(|XMLHttpRequest|sendNativeMessage|runtime\.onMessage|document\.cookie|localStorage|sessionStorage/);
+});
+
+test("the script talks to the app over one named channel and answers each request with the same number", async () => {
+  const p = page(`<button>Go</button>`);
+  const sent = []; let onMessage; let connectedTo;
+  const port = { postMessage: (m) => sent.push(m), onMessage: { addListener: (fn) => { onMessage = fn; } }, onDisconnect: { addListener() {} } };
+  const root = Object.assign(p.window, { browser: { runtime: { connectNative: (name) => { connectedTo = name; return port; } } } });
+  attach(root);
+  assert.equal(connectedTo, "ultronagent");
+  await onMessage({ id: 7, command: { cmd: "snapshot" } });
+  assert.equal(sent.length, 1); assert.equal(sent[0].id, 7); assert.equal(sent[0].result.ok, true); assert.equal(sent[0].result.elements[0].name, "Go");
+  await onMessage({ id: 8, command: { cmd: "eval", code: "1" } });
+  assert.equal(sent[1].id, 8); assert.equal(sent[1].result.ok, false);
+  await onMessage({ id: "x", command: { cmd: "snapshot" } });
+  await onMessage("not an object");
+  assert.equal(sent.length, 2, "a request without a numeric id is ignored");
 });

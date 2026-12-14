@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 /**
  * Source-level guards for the account browser. The behaviour itself can only be checked on a phone, so these pin the rules that
@@ -12,7 +12,10 @@ const JAVA = "android/app/src/main/java/app/ultron/mobile/";
 const runtime = read(`${JAVA}UltronBrowserRuntime.java`);
 const activity = read(`${JAVA}UltronBrowserActivity.java`);
 const plugin = read(`${JAVA}UltronBrowserPlugin.java`);
-const all = { runtime, activity, plugin };
+const agent = read(`${JAVA}UltronBrowserAgent.java`);
+const panel = read(`${JAVA}UltronBrowserPanel.java`);
+const all = { runtime, activity, plugin, agent, panel };
+const screenFiles = { runtime, activity, plugin }; // the full-screen browser and its plumbing: still no extension code at all
 const code = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, ""); // rules apply to code, not to comments explaining them
 
 test("the browser tells the truth about itself: no user-agent changes, no hidden automation, no fingerprint tricks", () => {
@@ -23,7 +26,10 @@ test("the browser tells the truth about itself: no user-agent changes, no hidden
 
 test("a page cannot call into the app, and nothing is read from the owner's sessions", () => {
   for (const [name, src] of Object.entries(all)) {
-    assert.doesNotMatch(code(src), /addJavascriptInterface|evaluateJavascript|WebExtension|MessageDelegate|CookieManager|getCookie|SessionStorage|passwordSaver|autofill|Autofill|loginStorage|LoginStorage/, name);
+    assert.doesNotMatch(code(src), /addJavascriptInterface|evaluateJavascript|CookieManager|getCookie|SessionStorage|passwordSaver|autofill|Autofill|loginStorage|LoginStorage/, name);
+  }
+  for (const [name, src] of Object.entries(screenFiles)) {
+    assert.doesNotMatch(code(src), /WebExtension|MessageDelegate/, `${name}: extension code lives only in UltronBrowserAgent and UltronBrowserPanel`);
   }
   assert.match(plugin, /clearDataForSessionContext\(contextId\)/, "wiping removes one account's data");
   assert.doesNotMatch(code(plugin), /\.clearData\(|clearDataFromHost|clearDataFromBaseDomain/, "and never everything");
@@ -104,4 +110,83 @@ test("the web layer and the native plugin agree on the plugin name and the metho
     assert.match(ts, new RegExp(`${method}\\(`), `${method} is declared for the web layer`);
     assert.match(plugin, new RegExp(`@PluginMethod\\s+public void ${method}\\(PluginCall call\\)`), `${method} exists in the plugin`);
   }
+});
+
+const COMMANDS = ["click", "read", "scroll", "select", "snapshot", "type", "wait"];
+
+test("only the extension built into the app is installed, from the app's own files, and nothing else", () => {
+  const a = code(agent);
+  const loads = [...a.matchAll(/ensureBuiltIn\(([^)]*)\)/g)].map((m) => m[1].replace(/\s+/g, " ").trim());
+  assert.deepEqual(loads, ['"resource://android/assets/ultron-agent/", "page-agent@ultron.app"']);
+  for (const [name, src] of Object.entries(all)) {
+    assert.doesNotMatch(code(src), /installWebExtension|\.install\(|installBuiltIn|\.uninstall\(|setAllowedInPrivateBrowsing|\.enable\(/, name);
+  }
+  assert.ok(existsSync(new URL("../android/app/src/main/assets/ultron-agent/manifest.json", import.meta.url)), "the extension files ship in the app");
+  assert.match(read("android/app/src/main/assets/ultron-agent/manifest.json"), /"id":\s*"page-agent@ultron\.app"/, "the id in the app and in the manifest agree");
+});
+
+test("a connection from a page is only accepted from our own extension's content script in the top page of an allowed web address", () => {
+  const a = code(agent);
+  assert.match(a, /ENV_TYPE_CONTENT_SCRIPT/); assert.match(a, /isTopLevel/);
+  assert.match(a, /EXTENSION_ID\.equals\(/); assert.match(a, /isWebUrl\(/);
+  assert.match(a, /incoming\.disconnect\(\)/, "anything else is cut off");
+  assert.match(a, /onMessage\(/); assert.match(a, /return GeckoResult\.fromValue\(null\)|return null;/, "one-off messages from pages get no answer");
+});
+
+test("the command list is fixed, and the same on the app side as in the extension", () => {
+  const java = [...code(agent).matchAll(/"(\w+)"\s*[,)]/g)].map((m) => m[1]);
+  const listed = /COMMANDS\s*=\s*new HashSet<>\(Arrays\.asList\(([^)]*)\)\)/.exec(code(agent))?.[1] ?? "";
+  assert.deepEqual([...listed.matchAll(/"(\w+)"/g)].map((m) => m[1]).sort(), COMMANDS);
+  const js = read("android/app/src/main/assets/ultron-agent/agent.js");
+  const keys = /var COMMANDS = \{([^}]*)\}/.exec(js)?.[1] ?? "";
+  assert.deepEqual([...keys.matchAll(/(\w+):/g)].map((m) => m[1]).sort(), COMMANDS);
+  assert.ok(java.length > 0);
+  assert.match(code(agent), /buildCommand\(/, "a command is rebuilt from known fields only, so nothing else passes through");
+  for (const key of ["cmd", "id", "text", "submit", "value", "to", "by", "ms"]) assert.match(code(agent), new RegExp(`"${key}"`), key);
+});
+
+test("commands run only while the panel is on screen, one at a time, each with a time limit", () => {
+  const a = code(agent);
+  assert.match(a, /panel_hidden/); assert.match(a, /busy/); assert.match(a, /AGENT_TIMEOUT_MS\s*=\s*\d+/);
+  assert.match(a, /postDelayed\(/); assert.match(a, /page_changed/, "a command in flight when the page changes is answered, not lost");
+  const ms = Number(/AGENT_TIMEOUT_MS\s*=\s*(\d+)/.exec(a)?.[1]);
+  assert.ok(ms >= 12000 && ms <= 30000, "longer than the longest wait the extension allows (10 s), but not open-ended");
+});
+
+test("the panel is part of the main screen, tied to one valid account, and closes everything when hidden", () => {
+  const p = code(panel);
+  assert.match(p, /contextIdFor\(/); assert.match(p, /isWebUrl\(/); assert.match(p, /usePrivateMode\(false\)/);
+  assert.match(p, /android\.R\.id\.content/, "it is drawn inside the main window, not as another screen");
+  assert.doesNotMatch(p, /startActivity|Intent\(/);
+  assert.match(p, /releaseSession\(\)/); assert.match(p, /session\.close\(\)/);
+  assert.match(p, /static void hide\(/);
+});
+
+test("the panel keeps every rule of the full-screen browser: web pages only, every permission denied, pop-ups in the same view, no downloads", () => {
+  const p = code(panel);
+  assert.match(p, /isAllowedNavigation\(request\.uri\)/); assert.match(p, /AllowOrDeny\.DENY/);
+  assert.match(p, /class DenyEverything implements GeckoSession\.PermissionDelegate/);
+  assert.equal((p.match(/callback\.reject\(\)/g) ?? []).length, 2);
+  assert.doesNotMatch(p, /VALUE_ALLOW|VALUE_PROMPT|\.grant\(/);
+  assert.match(p, /setPermissionDelegate\(new DenyEverything\(\)\)/);
+  assert.match(p, /public GeckoResult<GeckoSession> onNewSession/); assert.match(p, /return GeckoResult\.fromValue\(null\);/);
+  assert.doesNotMatch(p, /onExternalResponse|DownloadManager|WebResponse/);
+});
+
+test("page contents are never written to the log, and only the address (no query) and title leave the panel", () => {
+  for (const [name, src] of Object.entries({ agent, panel })) assert.doesNotMatch(code(src), /\bLog\.\w\(|System\.out|printStackTrace|Timber/, name);
+  assert.match(code(panel), /addressOnly\(/);
+  const events = [...code(plugin).matchAll(/ev\.put\("(\w+)"/g)].map((m) => m[1]).sort();
+  assert.deepEqual(events, ["title", "url"]);
+  assert.match(code(plugin), /notifyListeners\("pageChanged"/);
+});
+
+test("the web layer and the plugin agree on the panel and agent methods; only the app's own screen can call them", () => {
+  const ts = read("src/browser/browser-native.ts");
+  for (const method of ["panelShow", "panelMove", "panelHide", "agent"]) {
+    assert.match(ts, new RegExp(`${method}\\(`), `${method} is declared for the web layer`);
+    assert.match(plugin, new RegExp(`@PluginMethod\\s+public void ${method}\\(PluginCall call\\)`), `${method} exists in the plugin`);
+  }
+  assert.match(ts, /pageChanged/);
+  assert.match(code(plugin), /contextIdFor\(/, "the panel is opened only for a valid account id");
 });

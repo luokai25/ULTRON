@@ -3,6 +3,7 @@ package app.ultron.mobile;
 import android.content.Intent;
 import android.os.Build;
 import androidx.activity.result.ActivityResult;
+import org.json.JSONException;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -16,9 +17,14 @@ import com.getcapacitor.annotation.CapacitorPlugin;
  *   isAvailable()                      whether this phone can run the browser engine
  *   open({ accountId, url, label })    opens the account's browser; resolves when the owner presses Done
  *   wipe({ accountId })                deletes that account's cookies and site data
+ *   panelShow({ accountId, url, rect }) shows a small browser panel inside the main screen, over the placeholder at rect (CSS px)
+ *   panelMove({ rect }) / panelHide()  moves it / closes the page completely
+ *   agent({ command })                 runs one command from a fixed list on the panel's page and returns the page's answer
+ *   event pageChanged { url, title }   the panel's page changed or finished loading (address without its query)
  *
- * Nothing here returns cookies, passwords or page contents. The only thing that comes back is the last page's address (without
- * its query) and title, so the account list can show where the owner left off.
+ * Nothing here returns cookies or passwords. The full-screen browser returns only the last page's address (without its query)
+ * and title. The panel's agent() answers are what the page-control extension reports (see assets/ultron-agent): protected fields
+ * never carry a value. Only the app's own screen can call these methods.
  */
 @CapacitorPlugin(name = "UltronBrowser")
 public final class UltronBrowserPlugin extends Plugin {
@@ -85,6 +91,84 @@ public final class UltronBrowserPlugin extends Plugin {
                 call.reject("Could not clear this account's data.", failed);
             }
         });
+    }
+
+    @PluginMethod
+    public void panelShow(PluginCall call) {
+        final String accountId = call.getString("accountId");
+        final String url = call.getString("url");
+        final JSObject rect = call.getObject("rect");
+        try {
+            UltronBrowserRuntime.contextIdFor(accountId);
+        } catch (IllegalArgumentException invalid) {
+            call.reject("That account id is not valid.");
+            return;
+        }
+        if (!UltronBrowserRuntime.isWebUrl(url)) {
+            call.reject("Only web addresses can be opened.");
+            return;
+        }
+        final UltronBrowserPanel.Box box = boxOf(rect);
+        if (box == null || !box.valid()) {
+            call.reject("The panel position is not valid.");
+            return;
+        }
+        getActivity().runOnUiThread(() -> {
+            try {
+                UltronBrowserPanel.show(getActivity(), getBridge().getWebView(), accountId, url, box, (pageUrl, pageTitle) -> {
+                    JSObject ev = new JSObject();
+                    ev.put("url", pageUrl);
+                    ev.put("title", pageTitle);
+                    notifyListeners("pageChanged", ev);
+                });
+                call.resolve();
+            } catch (RuntimeException failed) {
+                call.reject("Could not open the browser panel.", failed);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void panelMove(PluginCall call) {
+        final UltronBrowserPanel.Box box = boxOf(call.getObject("rect"));
+        if (box == null || !box.valid()) {
+            call.reject("The panel position is not valid.");
+            return;
+        }
+        getActivity().runOnUiThread(() -> {
+            UltronBrowserPanel.move(box);
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void panelHide(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            UltronBrowserPanel.hide();
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void agent(PluginCall call) {
+        final JSObject command = call.getObject("command");
+        if (command == null) {
+            call.reject("A command is needed.");
+            return;
+        }
+        getActivity().runOnUiThread(() -> UltronBrowserPanel.agent(command, reply -> {
+            try {
+                call.resolve(new JSObject(reply.toString()));
+            } catch (JSONException unreadable) {
+                call.reject("The page's answer could not be read.");
+            }
+        }));
+    }
+
+    private static UltronBrowserPanel.Box boxOf(JSObject rect) {
+        if (rect == null) return null;
+        return new UltronBrowserPanel.Box(rect.optDouble("x", Double.NaN), rect.optDouble("y", Double.NaN),
+            rect.optDouble("width", Double.NaN), rect.optDouble("height", Double.NaN));
     }
 
     private static String valueOrEmpty(String value) {
