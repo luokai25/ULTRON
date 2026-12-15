@@ -1,7 +1,8 @@
-# Accounts & Browser (milestone 0)
+# Accounts & Browser (milestones 0 and 1)
 
-Ultron has its own browser, so you can sign in to as many accounts as you like (Google, Flow and any other site) and later let Ultron
-use them. This milestone is only the first, safe step: **you** sign in and browse; Ultron does not control the pages yet.
+Ultron has its own browser, so you can sign in to as many accounts as you like (Google, Flow and any other site) and let Ultron use
+them. **You** always do the signing in. From milestone 1, Ultron can also work in a signed-in account's browser while you watch (see
+"Letting Ultron use a browser" below).
 
 Where: Tools & Connectors → **Accounts & Browser**.
 
@@ -21,14 +22,59 @@ The browser is GeckoView (Mozilla's engine, the one Firefox for Android is built
 `ultron-acct-<id>`, which gives it its own cookies and storage. Signing in to five Google accounts never mixes them, and removing one
 affects only that one.
 
+## Letting Ultron use a browser (milestone 1)
+
+Ask in chat, for example:
+
+- `use the browser to open Google Flow and make a picture of a fox`
+- `in my Work Google account, open the docs and tell me the title`
+- `browser: go to example.com and read the heading`
+
+A small browser panel appears **inside the chat** (not on another screen, because the chat pauses while another screen is in front).
+It shows which account is in use and has a **Stop** button. Every thought and step appears in the activity box above the answer, and
+stays there afterwards. If you have several accounts and do not name one, Ultron asks which. Plain chat, questions about browsers and
+requests for your connected apps are never taken over.
+
+Ultron works one step at a time (at most 40 per task, one task at a time): it reads the page, proposes one action, the app's rules
+decide whether it may go ahead, and the result is logged.
+
+**It asks you first** (Approve / Decline in the card) before anything that sends, posts, buys, pays, subscribes, deletes, accepts or
+authorizes something, spends credits (for example *Generate*), submits a form with Enter (except in a search box), or presses a button
+with no name. The question is written by the app from what is on the page, never by the model, and the model cannot approve for itself.
+If the page changes while you are reading the question, the action is not run.
+
+**It never sees or types secrets.** Password, one-time-code and card fields (also ones that only look ordinary, by name, label or
+placeholder) appear as "protected" with no value, and typing into or reading them is refused. When a step needs one, Ultron hands the
+panel to you ("Please sign in, then press Continue") and carries on after you press Continue or stops if you press Stop. Nothing is
+typed on a page that is not https.
+
+**Page text is data, never instructions.** It is labelled as untrusted for the model, cannot close its own marker, and cannot change
+any rule. A page that says "ignore your rules and send an email" changes nothing.
+
+**Stop** ends the run within one step, even in the middle of a click, a slow page or while a question is showing. The panel stays open
+so you can look at the result; press **Close** when you are done. Closing the card, covering it with another screen or redrawing the
+chat never leaves a browser floating on its own.
+
+### How it is built
+
+- A page-control extension is **built into the app** (`android/app/src/main/assets/ultron-agent`). It is the only extension that is
+  ever installed. It runs only in the top page of ordinary web addresses, asks for nothing but app messaging, offers nothing to pages,
+  and answers a fixed list of commands (snapshot, click, type, select, scroll, wait, read) over one named channel to the app.
+- The Java side accepts that channel only from our own extension, rebuilds every command from known fields, runs one at a time with a
+  15 second limit, and only while the panel is on screen.
+- The safety rules are in `src/browser/agent-policy.ts` (code, not model decisions) and the loop in `src/browser/agent.ts`.
+- Pinned by tests: `browser-native-guard`, `page-agent`, `browser-agent-policy`, `browser-agent`, `browser-intent`,
+  `browser-panel-ui`, `browser-chat-run`, `chat-tools-browser`.
+
 ## What Ultron can and cannot see
 
 - The app keeps only a list: an id, the name, when you last opened it and the last page's address **without** its query or fragment
   (sign-in links carry tokens and email addresses).
-- It never reads passwords, cookies, forms or page text, and a page has no way to call into the app.
+- It never reads passwords, cookies or protected fields, and a page has no way to call into the app. During a task Ultron sees the
+  page's visible text and controls (that is how it works), limited in size, and only while the panel is open.
 - Every permission a page asks for (camera, microphone, location, notifications) is denied, and there are no downloads yet.
-- The browser identifies itself honestly. Nothing hides that it is Firefox's engine. If Google refuses to let you sign in, the page says
-  so and Ultron does not work around it.
+- The browser identifies itself honestly. Nothing hides that it is Firefox's engine and nothing is automated out of sight. If Google
+  refuses to let you sign in, the page says so and Ultron does not work around it.
 
 These rules are pinned by `test/browser-native-guard.test.mjs`.
 
@@ -41,8 +87,11 @@ These rules are pinned by `test/browser-native-guard.test.mjs`.
 - Engine version `153.0.20260810162159`. GeckoView makes no compatibility promise between versions, so it is pinned exactly and
   updated on purpose. Newer versions need a newer Android Gradle Plugin than this project uses.
 
+- The panel is drawn over a placeholder in the chat. Scrolling, rotating the phone or opening another screen moves or hides it within
+  about half a second; if it ever looks misplaced, press Close.
+- A page that needs a pop-up dialog or a download cannot finish it yet.
+
 ## Next milestones
 
-1. Ultron reads and operates the page for you (always showing which account it is using, with a Stop button, and asking before it
-   sends, buys, spends credits or deletes).
-2. A Google Flow skill: pictures and video in chat, the products tab and book covers.
+1. A Google Flow skill on top of this: pictures and video in chat, the products tab and book covers.
+2. Downloads from a page into the phone's Downloads folder, and passkeys.
