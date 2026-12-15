@@ -1,0 +1,259 @@
+import { MAX_STEPS, buildStepPrompt, decide, parseModelAction, toCommand, type ModelAction, type PageSnapshot, type SnapshotElement } from "./agent-policy";
+import type { AgentCommand, AgentResult } from "./browser-native";
+
+/**
+ * The browser agent loop. Each round: look at the page, ask the model for ONE action, let the safety policy decide (allow, ask the
+ * owner, or refuse), run it, and record it in the activity box. It never types secrets, never approves for itself, and stops within
+ * one step when the owner presses Stop.
+ *
+ * Everything outside this file is passed in (the browser panel, the model, the approval prompt), so the loop runs and is tested
+ * without a phone.
+ */
+
+export type RunStatus = "done" | "stopped" | "failed" | "limit";
+export type RunResult = { status: RunStatus; summary: string; steps: number };
+
+export type AgentLog = {
+  start(kind: "thought" | "tool" | "text", title: string, opts?: { detail?: string; account?: string; status?: "running" | "waiting" | "done" | "error" }): string;
+  finish(id: string, result: { status?: "done" | "error"; title?: string; detail?: string }): void;
+  setStatus(id: string, status: "running" | "waiting" | "done" | "error"): void;
+  setTitle(id: string, title: string): void;
+  finishAll(reason: string): void;
+};
+
+export type AgentLimits = { maxSteps: number; stepMs: number; nativeMs: number; runMs: number; notReadyRetries: number; notReadyDelayMs: number };
+
+export type AgentDeps = {
+  native: { agent(options: { command: AgentCommand }): Promise<AgentResult> };
+  /** The model call. Must stop when the signal is aborted. */
+  ask(prompt: { system: string; user: string }, signal: AbortSignal): Promise<string>;
+  /** Shows the owner what is about to happen. Resolves true only when the OWNER says yes. Must close when the signal is aborted. */
+  approve(request: { summary: string; account: string }, signal: AbortSignal): Promise<boolean>;
+  /** Hands the browser panel to the owner (for example to sign in) until he presses Continue or Stop. */
+  waitForOwner(question: string, signal: AbortSignal): Promise<"continue" | "stop">;
+  log: AgentLog;
+  account: { id: string; label: string };
+  signal: AbortSignal;
+  limits?: Partial<AgentLimits>;
+  sleep?: (ms: number) => Promise<void>;
+};
+
+const DEFAULTS: AgentLimits = { maxSteps: MAX_STEPS, stepMs: 60_000, nativeMs: 20_000, runMs: 20 * 60_000, notReadyRetries: 20, notReadyDelayMs: 500 };
+const MAX_INVALID = 3;
+const MAX_REFUSED = 5;
+const MAX_FAILED = 5;
+const MAX_ASKS = 5;
+
+const clip = (s: unknown, n: number): string => String(s ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, n);
+
+class Timeout extends Error { constructor(what: string) { super(`${what} took too long`); this.name = "Timeout"; } }
+
+function limit<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Timeout(what)), ms);
+    p.then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
+  });
+}
+
+type Raced<T> = { stopped: true } | { stopped: false; value: T };
+
+/** Resolves as soon as the signal aborts, without waiting for the work, so Stop is never held up by a slow page or model. */
+function raceStop<T>(p: Promise<T>, signal: AbortSignal): Promise<Raced<T>> {
+  return new Promise<Raced<T>>((resolve, reject) => {
+    if (signal.aborted) { p.catch(() => undefined); resolve({ stopped: true }); return; }
+    const onAbort = (): void => resolve({ stopped: true });
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then((value) => { signal.removeEventListener("abort", onAbort); resolve({ stopped: false, value }); }, (e) => { signal.removeEventListener("abort", onAbort); reject(e); });
+  });
+}
+
+const ERROR_TEXT: Record<string, string> = {
+  panel_hidden: "The browser panel was closed.", page_not_ready: "The page is not ready yet.", page_changed: "The page changed.", timeout: "The page did not answer in time.",
+  protected_field: "That is a protected field.", unknown_id: "That element is gone.", not_visible: "That element is not visible.", disabled: "That control is disabled.",
+  busy: "Another command is still running.", bad_command: "The command was not valid.", no_such_option: "That option is not in the list.", not_a_text_field: "That is not a text field.",
+  not_a_select: "That is not a list.", failed: "The page could not do that.",
+};
+const errorText = (code: unknown): string => ERROR_TEXT[String(code)] ?? "The page could not do that.";
+
+/** Reads the extension's answer into a snapshot, keeping only known fields. A protected field never keeps a value. */
+function toSnapshot(r: AgentResult): PageSnapshot {
+  const elements: SnapshotElement[] = [];
+  if (Array.isArray(r.elements)) {
+    for (const raw of r.elements.slice(0, 150)) {
+      if (!raw || typeof raw !== "object") continue;
+      const e = raw as Record<string, unknown>;
+      if (typeof e.id !== "string" || !/^e\d{1,9}$/.test(e.id)) continue;
+      const state = Array.isArray(e.state) ? e.state.filter((x): x is string => typeof x === "string").slice(0, 6) : [];
+      const item: SnapshotElement = { id: e.id, role: clip(e.role, 20), name: clip(e.name, 80), state };
+      if (!state.includes("protected") && typeof e.value === "string" && e.value) item.value = clip(e.value, 80);
+      elements.push(item);
+    }
+  }
+  return { url: clip(r.url, 500), title: clip(r.title, 120), elements, text: clip(r.text, 4000), truncated: r.truncated === true };
+}
+
+function describe(a: ModelAction, snap: PageSnapshot): { title: string; past: string } {
+  const named = (id: string): string => { const e = snap.elements.find((x) => x.id === id); return e?.name ? `“${clip(e.name, 60)}”` : "an unnamed control"; };
+  switch (a.action) {
+    case "click": return { title: `Click ${named(a.id)}`, past: `clicked ${a.id} (${named(a.id)})` };
+    case "type": return { title: `Type into ${named(a.id)}${a.submit ? " and press Enter" : ""}`, past: `typed into ${a.id} (${named(a.id)})${a.submit ? " and pressed Enter" : ""}` };
+    case "select": return { title: `Choose “${clip(a.value, 40)}” in ${named(a.id)}`, past: `chose “${clip(a.value, 40)}” in ${a.id} (${named(a.id)})` };
+    case "scroll": { const t = "to" in a ? `to the ${a.to}` : a.by >= 0 ? "down" : "up"; return { title: `Scroll ${t}`, past: `scrolled ${t}` }; }
+    case "wait": return { title: a.text ? `Wait for “${clip(a.text, 40)}”` : "Wait for the page", past: a.text ? `waited for “${clip(a.text, 40)}”` : "waited" };
+    case "read": return { title: a.id ? `Read ${named(a.id)}` : "Read the page", past: a.id ? `read ${a.id}` : "read the page" };
+    case "done": return { title: "Finish", past: "finished" };
+    case "ask_owner": return { title: "Ask you", past: "asked the owner" };
+  }
+}
+
+export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<RunResult> {
+  const L: AgentLimits = { ...DEFAULTS, ...(deps.limits ?? {}) };
+  const { log, signal, account } = deps;
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const started = Date.now();
+  const history: string[] = [];
+  let steps = 0; let invalid = 0; let refused = 0; let failed = 0; let asks = 0; let readResult = "";
+
+  const end = (status: RunStatus, summary: string): RunResult => {
+    if (status === "stopped") log.finishAll(summary); else log.finishAll(status === "done" ? "Finished." : summary);
+    return { status, summary, steps };
+  };
+  const stopped = (): RunResult => end("stopped", "Stopped by you.");
+
+  async function readPage(): Promise<{ ok: true; snap: PageSnapshot } | { ok: false; result: RunResult }> {
+    for (let attempt = 0; attempt <= L.notReadyRetries; attempt++) {
+      let raced: Raced<AgentResult>;
+      try { raced = await raceStop(limit(deps.native.agent({ command: { cmd: "snapshot" } }), L.nativeMs, "The page"), signal); }
+      catch { return { ok: false, result: end("failed", "The page did not answer, so I stopped.") }; }
+      if (raced.stopped) return { ok: false, result: stopped() };
+      const r = raced.value;
+      if (r.ok) return { ok: true, snap: toSnapshot(r) };
+      if (r.error === "panel_hidden") return { ok: false, result: end("failed", "The browser panel was closed, so I stopped.") };
+      if (["page_not_ready", "page_changed", "busy", "timeout"].includes(String(r.error))) {
+        const waited = await raceStop(sleep(L.notReadyDelayMs), signal);
+        if (waited.stopped) return { ok: false, result: stopped() };
+        continue;
+      }
+      return { ok: false, result: end("failed", `I could not read the page (${errorText(r.error)})`) };
+    }
+    return { ok: false, result: end("failed", "The page never became ready, so I stopped.") };
+  }
+
+  for (let n = 1; n <= L.maxSteps; n++) {
+    if (signal.aborted) return stopped();
+    if (Date.now() - started > L.runMs) return end("limit", "Stopped because this run took too long.");
+
+    const page = await readPage();
+    if (!page.ok) return page.result;
+    const snap = page.snap;
+    steps = n;
+
+    const thought = log.start("thought", "Thinking about the next step", { account: account.label });
+    const prompt = buildStepPrompt({ goal, accountLabel: account.label, snapshot: snap, history, stepNo: n, maxSteps: L.maxSteps, ...(readResult ? { readResult } : {}) });
+    readResult = "";
+    let text: string;
+    try {
+      const raced = await raceStop(limit(deps.ask(prompt, signal), L.stepMs, "The model"), signal);
+      if (raced.stopped) return stopped();
+      text = raced.value;
+    } catch (e) {
+      if (signal.aborted) return stopped();
+      const message = e instanceof Timeout ? "The model took too long to answer." : `The model failed: ${clip(e instanceof Error ? e.message : e, 200)}`;
+      log.finish(thought, { status: "error", title: "The model did not answer", detail: message });
+      return end("failed", message);
+    }
+    if (signal.aborted) return stopped();
+
+    const parsed = parseModelAction(text);
+    if (!parsed.ok) {
+      log.finish(thought, { status: "error", title: "That reply was not a usable action", detail: parsed.error });
+      history.push(`step ${n}: your reply was not a valid action (${parsed.error})`);
+      if (++invalid >= MAX_INVALID) return end("failed", "The model kept giving replies I could not use, so I stopped.");
+      continue;
+    }
+    invalid = 0;
+    const action = parsed.action; const info = describe(action, snap);
+    log.finish(thought, { title: parsed.why || info.title, ...(parsed.why ? { detail: parsed.why } : {}) });
+
+    if (action.action === "done") return end("done", action.summary || "Done.");
+
+    if (action.action === "ask_owner") {
+      if (++asks > MAX_ASKS) return end("failed", "I asked for your help too many times, so I stopped.");
+      const row = log.start("tool", `Needs you: ${action.question}`, { status: "waiting", account: account.label });
+      const raced = await raceStop(deps.waitForOwner(action.question, signal), signal);
+      if (raced.stopped) return stopped();
+      if (raced.value === "stop") { log.finish(row, { status: "error", detail: "You stopped the run." }); return stopped(); }
+      log.finish(row, { detail: "You carried on." });
+      history.push(`step ${n}: the owner did the step himself and pressed Continue`);
+      continue;
+    }
+
+    const decision = decide(action, snap);
+    if (decision.kind === "refuse") {
+      const row = log.start("tool", info.title, { account: account.label });
+      log.finish(row, { status: "error", title: `Not allowed: ${info.title}`, detail: decision.reason });
+      history.push(`step ${n}: refused by the app (${decision.reason})`);
+      if (++refused >= MAX_REFUSED) return end("failed", "I kept trying things that are not allowed, so I stopped.");
+      continue;
+    }
+
+    const row = log.start("tool", info.title, { account: account.label, ...(action.action === "type" ? { detail: `Typed: ${clip(action.text, 200)}` } : {}) });
+    if (decision.kind === "approve") {
+      log.setStatus(row, "waiting"); log.setTitle(row, `Waiting for your approval: ${decision.summary}`);
+      const raced = await raceStop(deps.approve({ summary: decision.summary, account: account.label }, signal), signal);
+      if (raced.stopped) return stopped();
+      if (raced.value !== true) {
+        log.finish(row, { status: "error", title: `Declined: ${decision.summary}`, detail: "You said no, so it was not done." });
+        history.push(`step ${n}: the owner declined: ${decision.summary}`);
+        continue;
+      }
+      // The page may have moved on while the owner was reading. Only run the action if the same control is still there.
+      const again = await readPage();
+      if (!again.ok) return again.result;
+      const was = "id" in action ? snap.elements.find((e) => e.id === action.id) : undefined;
+      const now = "id" in action ? again.snap.elements.find((e) => e.id === action.id) : undefined;
+      if (was && (!now || now.role !== was.role || now.name !== was.name)) {
+        log.finish(row, { status: "error", title: `Not done: ${decision.summary}`, detail: "The page changed while waiting for your answer, so nothing was done." });
+        history.push(`step ${n}: the page changed while waiting for approval, so the action was not run`);
+        continue;
+      }
+      log.setStatus(row, "running"); log.setTitle(row, info.title);
+    }
+
+    const command = toCommand(action);
+    if (!command) return end("failed", "The model asked for something the browser cannot do.");
+    let result: AgentResult;
+    try {
+      const raced = await raceStop(limit(deps.native.agent({ command }), L.nativeMs, "The page"), signal);
+      if (raced.stopped) return stopped();
+      result = raced.value;
+    } catch { result = { ok: false, error: "timeout" }; }
+    if (signal.aborted) return stopped();
+
+    if (result.ok) {
+      failed = 0; refused = 0;
+      log.finish(row, { detail: action.action === "wait" && result.found === false ? "The text did not appear." : "Done." });
+      history.push(`step ${n}: ${info.past} → ok${action.action === "wait" && result.found === false ? " (the text did not appear)" : ""}`);
+      if (action.action === "read" && typeof result.text === "string") readResult = result.text;
+    } else {
+      if (result.error === "panel_hidden") { log.finish(row, { status: "error", detail: errorText(result.error) }); return end("failed", "The browser panel was closed, so I stopped."); }
+      log.finish(row, { status: "error", detail: errorText(result.error) });
+      history.push(`step ${n}: ${info.past} → failed: ${String(result.error ?? "error")} (${errorText(result.error)})`);
+      if (++failed >= MAX_FAILED) return end("failed", "Things kept failing on the page, so I stopped.");
+    }
+  }
+  return end("limit", `Stopped after ${L.maxSteps} steps without finishing.`);
+}
+
+/** Only one run at a time. */
+export function createRunner(): { run(goal: string, deps: AgentDeps): Promise<RunResult>; busy(): boolean } {
+  let running = false;
+  return {
+    busy: () => running,
+    async run(goal, deps) {
+      if (running) throw new Error("A browser task is already running.");
+      running = true;
+      try { return await runBrowserAgent(goal, deps); } finally { running = false; }
+    },
+  };
+}

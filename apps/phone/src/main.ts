@@ -67,6 +67,8 @@ import { activityStatusFeed } from "./activity/status-feed";
 import { mountBrowserAccounts } from "./browser/accounts-ui";
 import { BrowserAccountsController } from "./browser/controller";
 import { nativeBrowser } from "./browser/browser-native";
+import { createChatBrowser } from "./browser/chat-run";
+import { createRunner } from "./browser/agent";
 import { buildToolAwareness } from "./connectors/awareness";
 import { askBrowserAccess, browserAccess } from "./connectors/browser-access";
 import type { LocalRoute as ProductsLocalRoute } from "./products/models";
@@ -2759,6 +2761,11 @@ async function submitTurn(raw: string): Promise<void> {
     toolContext = await gatherToolContext(text, convo.messages.slice(-7, -1).filter((m) => m.role === "user" || m.role === "assistant").map((m) => ({ role: m.role as "user" | "assistant", content: m.content.slice(0, 700) })), {
       http: toolHttp, parse: browserParse, renderer: webRenderer, composio: composioManager, complete: toolComplete, approve: askApproval, signal: turnController.signal,
       webEnabled: composioManager.getSettings().webInChat, browserAccess, askBrowserAccess,
+      browser: createChatBrowser({
+        accounts: () => browserAccounts.list(), availability: () => browserAccounts.availability(), native: nativeBrowser, complete: toolComplete,
+        log: activity, signal: turnController.signal, scrollHost: messagesEl, runner: browserRunner,
+        cardHost: () => { const card = document.createElement("div"); card.className = "bpanel-host"; reply.root.insertBefore(card, reply.body); card.scrollIntoView?.({ block: "center" }); return card; },
+      }),
       status: (label) => { activityFeed.say(label); renderLiveEvent(reply.body, { type: "thinking", stage: "tools", label }); },
     });
   } catch (error) {
@@ -4554,6 +4561,7 @@ mountConnectorSettings(req<HTMLElement>("#composio-panel-card"), composioManager
 mountAppsGrid(req<HTMLElement>("#composio-apps-grid"), composioManager, { openUrl: (url) => { void Browser.open({ url }); }, askUltron: (prompt) => { hideFeatureScreens(); setActiveNavigation(navChatButton); promptEl.value = prompt; autosize(); promptEl.focus(); } });
 // Accounts the owner signs in to inside Ultron's own browser (one separate space per account). Only the list lives here;
 // sign-in data stays inside the browser engine on the phone.
+const browserRunner = createRunner();
 const browserAccounts = new BrowserAccountsController({
   native: nativeBrowser,
   store: { read: () => readJson<unknown>("ultron.browser.accounts.v1", []), write: (accounts) => writeJson("ultron.browser.accounts.v1", accounts) },

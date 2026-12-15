@@ -10,6 +10,7 @@ import { detectFastIntent, runFastPath } from "./fast-paths";
 import { asksAboutConnections, connectedAppNames, connectionsStatusContext } from "./awareness";
 import type { BrowserAccess } from "./browser-access";
 import { researchContext, webResearch } from "./web-research";
+import { detectBrowserTask, type IntentAccount } from "../browser/intent";
 
 /**
  * Gives normal chat its senses: it reads links the user pastes, searches the web when the question needs current facts,
@@ -31,6 +32,12 @@ export type ChatToolsDeps = {
   /** The owner's one-time choice about browsing with the phone's browser engine. */
   browserAccess?: () => BrowserAccess;
   askBrowserAccess?: () => Promise<boolean>;
+  /** Working in an account's browser panel (see src/browser). Present only in the Android app. */
+  browser?: {
+    accounts(): readonly IntentAccount[];
+    available(): Promise<{ available: boolean; reason?: string }>;
+    run(request: { goal: string; account: IntentAccount }): Promise<string>;
+  };
 };
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"')\]]+/gi;
@@ -67,6 +74,20 @@ export async function gatherToolContext(text: string, history: Msg[], deps: Chat
   const out: ToolContext = { context: "", sources: [], usedWeb: false, usedConnectors: false };
   const parts: string[] = [];
   const cap = (): boolean => parts.join("").length > 11000;
+
+  // "Use the browser ..." or "... in my <account>": work in that account's browser panel. Decided by plain rules, not by a model.
+  if (deps.browser) {
+    const intent = detectBrowserTask(text, deps.browser.accounts());
+    if (intent.kind === "no_accounts") { out.directAnswer = "I need an account to browse with. Open Accounts & Browser in the menu, add one and sign in, then ask me again."; return out; }
+    if (intent.kind === "choose") { out.directAnswer = `Which account should I use? You have: ${intent.accounts.map((a) => a.label).join(", ")}. Tell me which, for example “in my ${intent.accounts[0]!.label} account”, and what you want done.`; return out; }
+    if (intent.kind === "run") {
+      const availability = await deps.browser.available();
+      if (!availability.available) { out.directAnswer = availability.reason ?? "The account browser is not available on this phone."; return out; }
+      try { out.directAnswer = await deps.browser.run({ goal: intent.goal, account: intent.account }); }
+      catch (e) { if (e instanceof DOMException && e.name === "AbortError") throw e; out.directAnswer = "I could not use the browser: " + (e instanceof Error ? e.message : "unknown error"); }
+      return out;
+    }
+  }
 
   if (deps.webEnabled) {
     const urls = extractUrls(text);

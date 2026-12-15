@@ -636,3 +636,20 @@ progress { width:100%; accent-color:var(--accent); }
 .activity .act-text{margin:2px 6px;font-size:14px;color:var(--text-secondary)}
 @keyframes act-spin{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.activity .act-spin{animation:none}}
+
+/* Browser panel card: the account in use, Stop, the place the native browser is drawn, and Ultron's questions */
+.bpanel-host:empty{display:none}
+.bpanel{margin:4px 0 12px;border:1px solid var(--border-strong);border-radius:var(--radius-lg);background:var(--surface-soft);overflow:hidden}
+.bpanel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px 8px 14px}
+.bpanel-acct{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;color:var(--text)}
+.bpanel-acct::before{content:"";display:inline-block;width:8px;height:8px;margin-right:8px;border-radius:50%;background:var(--accent)}
+.bpanel-stop,.bpanel-yes,.bpanel-no,.bpanel-continue{min-height:36px;padding:6px 16px;border:1px solid var(--border-strong);border-radius:999px;background:var(--surface);color:var(--text);font:inherit;font-size:13px}
+.bpanel-stop{flex:0 0 auto;border-color:var(--danger);color:var(--danger)}
+.bpanel-yes,.bpanel-continue{background:var(--accent);border-color:var(--accent);color:#fff}
+.bpanel-view{height:min(46vh,380px);min-height:220px;background:var(--bg)}
+.bpanel-ask{padding:12px 14px;border-top:1px solid var(--border);background:var(--surface)}
+.bpanel-q{margin:0 0 10px;font-size:14px;line-height:1.45;color:var(--text);overflow-wrap:anywhere}
+.bpanel-btns{display:flex;gap:8px;flex-wrap:wrap}
+.bpanel-status{padding:0 14px;font-size:13px;color:var(--text-secondary);overflow-wrap:anywhere}
+.bpanel-status:not(:empty){padding:10px 14px}
+.bpanel-status[data-kind="failed"]{color:var(--danger)}

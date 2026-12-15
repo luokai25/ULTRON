@@ -1,0 +1,72 @@
+import { extractUrls } from "../connectors/chat-tools";
+import type { ChatToolsDeps } from "../connectors/chat-tools";
+import { startUrl, type BrowserAccount } from "./accounts";
+import { runBrowserAgent, type AgentLog, type RunResult } from "./agent";
+import type { BrowserNative } from "./browser-native";
+import { mountBrowserPanel, type PanelUiOptions } from "./panel-ui";
+
+/**
+ * Runs one browser task for a chat message: puts the browser panel in the chat, lets the agent work in it while the owner watches,
+ * and turns the outcome into the answer. The panel stays open afterwards (the owner closes it) so he can look at the result.
+ */
+
+type Complete = (messages: Array<{ role: "system" | "user"; content: string }>, maxTokens: number, signal?: AbortSignal, effort?: "light" | "deep") => Promise<string>;
+
+export type ChatBrowserDeps = {
+  accounts(): readonly BrowserAccount[];
+  availability(): Promise<{ available: boolean; reason?: string }>;
+  native: BrowserNative;
+  complete: Complete;
+  log: AgentLog;
+  /** The chat turn's own Stop. */
+  signal: AbortSignal;
+  /** Where the card goes in the chat. */
+  cardHost(): HTMLElement;
+  scrollHost?: HTMLElement | null;
+  runner: { run: typeof runBrowserAgent; busy(): boolean };
+  win?: PanelUiOptions["win"];
+};
+
+function answerFor(r: RunResult): string {
+  switch (r.status) {
+    case "done": return r.summary;
+    case "stopped": return "Stopped. Nothing more will be done. The browser is still open below if you want to look; press Close when you are finished.";
+    case "failed": return `I could not finish that: ${r.summary}`;
+    case "limit": return r.summary;
+  }
+}
+
+export function createChatBrowser(d: ChatBrowserDeps): NonNullable<ChatToolsDeps["browser"]> {
+  return {
+    accounts: () => d.accounts(),
+    available: () => d.availability(),
+    async run({ goal, account: wanted }): Promise<string> {
+      const account = d.accounts().find((a) => a.id === wanted.id);
+      if (!account) throw new Error("That account was not found.");
+      if (d.runner.busy()) throw new Error("A browser task is already running.");
+
+      const stop = new AbortController();
+      const relay = (): void => stop.abort();
+      if (d.signal.aborted) stop.abort(); else d.signal.addEventListener("abort", relay, { once: true });
+
+      const ui = mountBrowserPanel(d.cardHost(), { account: account.label, native: d.native, onStop: () => stop.abort(), scrollHost: d.scrollHost, ...(d.win ? { win: d.win } : {}) });
+      try {
+        await ui.open(account.id, extractUrls(goal)[0] ?? account.lastUrl ?? startUrl(account, "account"));
+      } catch (e) { await ui.close(); d.signal.removeEventListener("abort", relay); throw e; }
+
+      let result: RunResult;
+      try {
+        result = await d.runner.run(goal, {
+          native: d.native,
+          ask: (prompt, signal) => d.complete([{ role: "system", content: prompt.system }, { role: "user", content: prompt.user }], 500, signal, "light"),
+          approve: (req, signal) => ui.approve(req.summary, signal),
+          waitForOwner: (question, signal) => ui.waitForOwner(question, signal),
+          log: d.log, account: { id: account.id, label: account.label }, signal: stop.signal,
+        });
+      } catch (e) { await ui.close(); throw e; }
+      finally { d.signal.removeEventListener("abort", relay); }
+      ui.finish(answerFor(result), result.status);
+      return answerFor(result);
+    },
+  };
+}
