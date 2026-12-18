@@ -1,7 +1,7 @@
 import "./products.css";
 import { blocksToHtml } from "./blocks";
 import { bookTitle, brandOf, disclaimerOf, imageLookup, sectionLabel } from "./book";
-import { fetchPage, generateIllustration, isPublicHttpUrl, research } from "./browser";
+import { fetchPage, isPublicHttpUrl, research } from "./browser";
 import { deepResearch } from "./deep-research";
 import { promptCondense, SYSTEM_WRITER } from "./prompts";
 import { clear, ago, el, shareBlob } from "./dom";
@@ -58,12 +58,11 @@ export function mountProducts(root: HTMLElement, host: ProductsHost): { open: (o
 
   // ---------- engine environment ----------
   const modelReady = (): boolean => choice.kind === "local" ? host.local.ready() : choice.kind === "cloud" ? true : Boolean(options && (options.cloud.length > 0 || options.localReady));
-  const makeEnv = (needImages = false): EngineEnv => {
+  const makeEnv = (_needImages = false): EngineEnv => {
     const { complete, concurrency } = host.testing?.completer?.(choice) ?? createCompleter(choice, host.local);
     return {
       complete, concurrency, signal: abort?.signal, persist: async (p) => { await saveProduct(p); },
       progress: onProgress, stream: (_id, text) => { liveText = text; if (liveNode) liveNode.textContent = text.slice(-900); },
-      image: needImages ? (prompt, mood, signal) => generateIllustration(http, prompt, mood, signal).catch(() => null) : undefined,
     };
   };
 

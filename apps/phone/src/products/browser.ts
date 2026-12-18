@@ -171,13 +171,3 @@ export async function trendingHeadlines(http: Http): Promise<string[]> {
   return out.slice(0, 40);
 }
 
-/** Free keyless illustration service. The caller embeds the bytes, so exports work offline afterwards. */
-export async function generateIllustration(http: Http, prompt: string, mood: string, signal?: AbortSignal): Promise<{ mime: string; data: string } | null> {
-  if (signal?.aborted) return null;
-  const styled = `Flat editorial illustration, soft shapes, ${mood || "calm"} colours, no text, no letters, no logos: ${prompt}`.slice(0, 380);
-  const res = await http.bytes(`https://image.pollinations.ai/prompt/${enc(styled)}?width=768&height=512&nologo=true&seed=${Math.abs(hash(prompt)) % 100000}`, { timeoutMs: 60000 });
-  if (res.status >= 400 || !/^image\/(png|jpe?g|webp)/i.test(res.mime) || res.base64.length < 2000 || res.base64.length > 2_600_000) return null;
-  return { mime: res.mime.toLowerCase().replace("jpg", "jpeg"), data: res.base64 };
-}
-
-function hash(s: string): number { let h = 5381; for (const c of s) h = (h * 33 + c.charCodeAt(0)) | 0; return h; }

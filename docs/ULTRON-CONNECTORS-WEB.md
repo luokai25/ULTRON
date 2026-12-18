@@ -65,7 +65,8 @@ Tools & Connectors, where more apps can be connected through a Composio sign-in 
 
 ## Pictures and video in chat
 
-"Make an image of ..." uses free, keyless services in order: Pollinations, then the AI Horde anonymous queue. Results appear inline (full-screen view and
-Download) and are stored on the device. "Make a video about ..." plans scenes, paints each one, and builds a real MP4/WebM on the phone (slow zoom, fades,
-captions). That is image-to-video; keyless text-to-video with real motion does not exist, so real AI motion goes through the owner's connected apps.
+"Make an image of ..." is made in **Google Flow**, in the owner's signed-in Google account, with Ultron's account browser
+(see ULTRON-BROWSER.md). There is no other picture service and no fallback: without a signed-in Google account Ultron says so.
+Results appear in the chat like a photo sent in a messaging app (tap to open, pinch to zoom, download) and are stored on the device.
+Video is not available yet (the old free slideshow maker was removed; video with Flow is the next step).
 Reasoning from models like Qwen3 is hidden behind a tap-to-open "Thought".

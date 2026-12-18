@@ -61,16 +61,12 @@ test("research merges public sources into notes and survives a failing source", 
   assert.ok(r.sources.every((s) => b.isPublicHttpUrl(s.url)));
 });
 
-test("trending headlines fall back to Wikipedia and illustrations are validated", async () => {
+test("trending headlines fall back to Wikipedia", async () => {
   const http = {
     get: async (url) => {
       if (url.includes("trends.google")) throw new Error("blocked");
       return { status: 200, url, contentType: "application/json", text: JSON.stringify({ items: [{ articles: [{ article: "Main_Page" }, { article: "Sleep_hygiene" }, { article: "Index_fund" }, { article: "Special:Search" }, { article: "Houseplant" }, { article: "Budget" }, { article: "Sourdough" }] }] }) };
     },
-    bytes: async (url) => (url.includes("tiny") ? { status: 200, mime: "image/png", base64: "AAAA" } : { status: 200, mime: "image/jpeg", base64: "A".repeat(4000) }),
   };
   assert.deepEqual((await b.trendingHeadlines(http)).slice(0, 2), ["Sleep hygiene", "Index fund"]);
-  assert.equal((await b.generateIllustration(http, "a wallet", "calm"))?.mime, "image/jpeg");
-  assert.equal(await b.generateIllustration({ ...http, bytes: async () => ({ status: 200, mime: "text/html", base64: "A".repeat(4000) }) }, "x", ""), null);
-  assert.equal(await b.generateIllustration({ ...http, bytes: async () => ({ status: 200, mime: "image/png", base64: "AAAA" }) }, "x", ""), null);
 });

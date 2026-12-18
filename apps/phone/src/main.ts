@@ -45,12 +45,10 @@ import { deleteDurableRecord, listDurableRecords, putDurableRecord, putDurableRe
 import { detectProductIntent } from "./products/intent";
 import { mountDownloadsSettings, saveToDevice, toast } from "./device-files";
 import { splitThinking, stripThinking, visibleReply } from "./think-filter";
-import { mediaCards, mediaSkeleton, setMediaHandlers, setSkeletonLabel, thoughtDetails, type MediaItem } from "./chat-extras";
+import { mediaCards, setMediaHandlers, thoughtDetails, type MediaItem } from "./chat-extras";
 import { DropboxStorage } from "./connectors/dropbox-storage";
-import { b64ToBytes, detectMediaIntent, fallbackScenes, generateImage, parseScenes, type MediaIntent, type Scene } from "./media-gen";
+import { b64ToBytes, detectMediaIntent } from "./media-intent";
 import { downloadName } from "./media-names";
-import { makeSlideshowVideo } from "./video-maker";
-import { extractJson } from "./products/json";
 import { createHttp } from "./products/http";
 import { createCompleter } from "./products/models";
 import { browserParse } from "./web/page";
@@ -3149,8 +3147,9 @@ async function submit(raw: string): Promise<void> {
   if (!busy && !pendingAttachments.length) {
     const intent = detectProductIntent(raw);
     if (intent) { handOffToProducts(raw, intent.topic); return; }
+    // Pictures go through the normal chat turn: Ultron makes them in Google Flow with the account browser (see browser/flow-skill.ts).
     const media = detectMediaIntent(raw);
-    if (media) { void handleMediaRequest(raw, media); return; }
+    if (media?.kind === "video") { answerVideoRequest(raw); return; }
   }
   try {
     await submitTurn(raw);
@@ -4590,60 +4589,16 @@ async function openProductsTab(options?: { topic?: string; autostart?: boolean }
 req<HTMLButtonElement>("#drawer-products").addEventListener("click", () => { void openProductsTab().catch((error) => { hideFeatureScreens(); console.error("[ULTRON products]", error); }); });
 
 
-/** "Make an image / video of X": generated with free keyless services, shown inline in the chat like ChatGPT does. */
-async function handleMediaRequest(raw: string, intent: MediaIntent): Promise<void> {
+/** "Make a video of X": the old free slideshow maker is gone, and video with Google Flow is not built yet. Say so plainly. */
+function answerVideoRequest(raw: string): void {
   let convo = active();
   if (!convo) { convo = { id: uid(), title: "New conversation", updatedAt: Date.now(), messages: [] }; store.conversations.push(convo); store.activeId = convo.id; }
   const text = raw.trim();
   if (convo.messages.length === 0) convo.title = text.length > 44 ? `${text.slice(0, 43)}…` : text;
-  const reply: Message = { id: uid(), role: "assistant", content: "" };
-  convo.messages.push({ role: "user", content: text }, reply);
+  convo.messages.push({ role: "user", content: text });
+  convo.messages.push({ id: uid(), role: "assistant", content: "I can make pictures with Google Flow now, but I cannot make videos yet. Video with Flow is the next thing I will learn. Ask me for a picture of the scene and I will make that." });
   convo.updatedAt = Date.now();
-  saveStore(); promptEl.value = ""; autosize(); renderConversation(); renderHistory();
-  const replyBody = messagesEl.lastElementChild?.querySelector<HTMLElement>(".body") ?? null;
-  const box = mediaSkeleton(intent.kind, "Starting…");
-  replyBody?.append(box);
-  scrollToEnd(false);
-  const controller = new AbortController();
-  busy = true; activeTurnController = controller; syncSendButton();
-  const label = (s: string): void => setSkeletonLabel(box, s);
-  const engineName = (e: string): string => (e === "horde" ? "the AI Horde community network" : "Pollinations");
-  const save = async (blob: Blob, mime: string, name: string, description: string): Promise<string> => (await saveLocalArtifact({ name, blob, mimeType: mime, description })).id;
-  try {
-    if (intent.kind === "image") {
-      const img = await generateImage(intent.prompt, { http: toolHttp, signal: controller.signal, status: label });
-      if (!img) throw new Error("none");
-      const id = await save(new Blob([img.bytes as BlobPart], { type: img.mime }), img.mime, `ultron-image-${Date.now()}.${img.mime.includes("png") ? "png" : img.mime.includes("webp") ? "webp" : "jpg"}`, intent.prompt);
-      reply.media = [{ id, kind: "image", title: intent.prompt.slice(0, 80), prompt: intent.prompt, mime: img.mime, source: img.engine }];
-      reply.content = `Here is your image. It was made with ${engineName(img.engine)} (free, no key) in ${Math.round(img.ms / 1000)}s. Tap it to open full screen or download it, and tell me what to change.`;
-    } else {
-      label("Planning the scenes");
-      let scenes: Scene[] = fallbackScenes(intent.prompt);
-      try {
-        const planned = parseScenes(extractJson(await toolComplete([{ role: "system", content: "You plan short videos. Reply with ONE JSON object only." }, { role: "user", content: `Video idea: ${intent.prompt}\nWrite 4 scenes for a ~13 second video. Each scene: a short on-screen caption (max 8 words) and a vivid image prompt (subject, setting, lighting, style; keep one consistent visual style across scenes; no text in the picture).\nJSON: {"scenes":[{"caption":"","imagePrompt":""}]}` }], 600, controller.signal)));
-        if (planned.length >= 2) scenes = planned;
-      } catch (error) { if (controller.signal.aborted) throw error; }
-      const slides: Array<{ image: Blob; caption: string }> = [];
-      for (const [i, scene] of scenes.entries()) {
-        if (controller.signal.aborted) throw new DOMException("Stopped", "AbortError");
-        label(`Scene ${i + 1} of ${scenes.length}: painting`);
-        const img = await generateImage(scene.imagePrompt, { http: toolHttp, signal: controller.signal, status: (s) => label(`Scene ${i + 1} of ${scenes.length}: ${s}`) });
-        if (img) slides.push({ image: new Blob([img.bytes as BlobPart], { type: img.mime }), caption: scene.caption });
-      }
-      if (slides.length < 2) throw new Error("none");
-      const video = await makeSlideshowVideo(slides, { onProgress: (f) => label(`Putting the video together ${Math.round(f * 100)}%`), signal: controller.signal });
-      const id = await save(video.blob, video.mime, `ultron-video-${Date.now()}.${video.mime.includes("mp4") ? "mp4" : "webm"}`, intent.prompt);
-      reply.media = [{ id, kind: "video", title: intent.prompt.slice(0, 80), prompt: intent.prompt, mime: video.mime }];
-      reply.content = `Here is your ${Math.round(video.seconds)}-second video, built on this phone from ${slides.length} AI pictures with slow motion and captions. True text-to-video needs a paid service, so I can also try your connected apps (for example Higgsfield or Shotstack) if you want real AI motion.`;
-    }
-  } catch (error) {
-    const aborted = error instanceof DOMException && error.name === "AbortError";
-    reply.content = aborted ? "Stopped." : `The free ${intent.kind} services did not answer (they are rate limited and can be busy). Try again in a minute. I can also make ${intent.kind === "video" ? "it" : "images"} with your connected apps, such as Canva or Higgsfield, through Composio.`;
-  }
-  box.remove();
-  convo.updatedAt = Date.now();
-  saveStore(); renderConversation(); renderHistory();
-  busy = false; activeTurnController = null; syncSendButton(); scrollToEnd(false);
+  saveStore(); promptEl.value = ""; autosize(); renderConversation(); renderHistory(); scrollToEnd(false);
 }
 
 /** "Make me an ebook about X" in normal chat: Ultron builds it in the products tab, so it lands in the projects gallery. */

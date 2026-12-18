@@ -93,10 +93,10 @@ test("ensureHome creates the folders, and a folder that already exists is not an
 
 test("saveUrl lets Dropbox fetch a public link into the right folder, and reports a failed save", async () => {
   const { store, calls } = client(sessioned((name, args) => (args.tools[0].tool_slug === "DROPBOX_CREATE_FOLDER" ? CONFLICT : wrap("DROPBOX_SAVE_URL", { status: "complete" }))));
-  const r = await store.saveUrl("https://image.pollinations.ai/prompt/x.png", "sunset.png");
+  const r = await store.saveUrl("https://images.example.test/x.png", "sunset.png");
   assert.equal(r.path, "/Ultron/Images/sunset.png");
   const save = calls.filter((c) => c[0] === "COMPOSIO_MULTI_EXECUTE_TOOL").map((c) => c[1].tools[0]).find((t) => t.tool_slug === "DROPBOX_SAVE_URL");
-  assert.deepEqual(save.arguments, { path: "/Ultron/Images/sunset.png", url: "https://image.pollinations.ai/prompt/x.png", wait: true, timeout_seconds: 90 });
+  assert.deepEqual(save.arguments, { path: "/Ultron/Images/sunset.png", url: "https://images.example.test/x.png", wait: true, timeout_seconds: 90 });
   await assert.rejects(() => store.saveUrl("http://insecure/x.png", "x.png"), /Only https/);
   const bad = client(sessioned((name, args) => (args.tools[0].tool_slug === "DROPBOX_CREATE_FOLDER" ? CONFLICT : wrap("DROPBOX_SAVE_URL", { status: "failed" }))));
   await assert.rejects(() => bad.store.saveUrl("https://x/y.mp3", "y.mp3"), /could not save that link/);
