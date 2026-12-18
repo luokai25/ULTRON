@@ -32,8 +32,10 @@ Ask in chat, for example:
 - `as a guest, open example.org and summarise the first section`
 - `browser: compare the price of the Kindle on amazon.com and bestbuy.com`
 
-A small browser panel appears **inside the chat** (not on another screen, because the chat pauses while another screen is in front).
-The card shows which account is in use, which site the panel is on, and a **Stop** button. Every thought and step appears in the activity
+A small browser panel appears **docked above the message box** (not on another screen, because the chat pauses while another screen is in front).
+It stays exactly where it is while you scroll the chat, which keeps scrolling in the space above it. The card shows which account is in
+use, which site the panel is on, a **Hide view / Show view** button (folds the browser away while keeping the card and any question; it
+opens again by itself when Ultron needs you to do something in it) and a **Stop** button. Every thought and step appears in the activity
 box above the answer and stays there afterwards. Plain chat, questions about websites ("what is amazon.com?"), a bare link and
 requests for your connected apps are not taken over.
 
@@ -102,8 +104,9 @@ These rules are pinned by `test/browser-native-guard.test.mjs`.
 - Engine version `153.0.20260810162159`. GeckoView makes no compatibility promise between versions, so it is pinned exactly and
   updated on purpose. Newer versions need a newer Android Gradle Plugin than this project uses.
 
-- The panel is drawn over a placeholder in the chat. Scrolling, rotating the phone or opening another screen moves or hides it within
-  about half a second; if it ever looks misplaced, press Close.
+- The panel is a native view drawn over a fixed slot above the message box. Rotating the phone or the keyboard opening re-fits it at once. If a
+  menu or sheet is drawn over it, it steps out of the way within a fraction of a second and returns when the menu closes. If it ever looks
+  misplaced, press Close.
 - A page that needs a pop-up dialog or a download cannot finish it yet.
 
 ## Next milestones

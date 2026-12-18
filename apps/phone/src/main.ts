@@ -2763,8 +2763,8 @@ async function submitTurn(raw: string): Promise<void> {
       webEnabled: composioManager.getSettings().webInChat, browserAccess, askBrowserAccess,
       browser: createChatBrowser({
         accounts: () => browserAccounts.list(), availability: () => browserAccounts.availability(), native: nativeBrowser, complete: toolComplete,
-        log: activity, signal: turnController.signal, scrollHost: messagesEl, runner: browserRunner,
-        cardHost: () => { const card = document.createElement("div"); card.className = "bpanel-host"; reply.root.insertBefore(card, reply.body); card.scrollIntoView?.({ block: "center" }); return card; },
+        log: activity, signal: turnController.signal, runner: browserRunner,
+        cardHost: () => req<HTMLElement>("#browser-dock"),
       }),
       status: (label) => { activityFeed.say(label); renderLiveEvent(reply.body, { type: "thinking", stage: "tools", label }); },
     });

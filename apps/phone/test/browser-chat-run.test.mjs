@@ -105,3 +105,13 @@ test("the card follows the page: the site name updates as the panel moves around
   await run;
   assert.match(t.host.querySelector(".bpanel-site")?.textContent ?? "", /news\.example\.test/);
 });
+
+test("a new task replaces the card of an earlier one instead of stacking a second panel on top", async () => {
+  const t = setup();
+  await t.browser.run({ goal: "open https://example.test/one", account: work });
+  assert.equal(t.host.querySelectorAll(".bpanel").length, 1);
+  await t.browser.run({ goal: "open https://example.test/two", account: work });
+  assert.equal(t.host.querySelectorAll(".bpanel").length, 1, "only the new card is there");
+  const order = t.calls.filter((c) => c[0] === "show" || c[0] === "hide").map((c) => c[0]);
+  assert.deepEqual(order, ["show", "hide", "show"], "the old panel is closed before the new one opens");
+});

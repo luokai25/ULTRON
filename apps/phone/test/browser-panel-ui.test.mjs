@@ -1,4 +1,5 @@
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { loadSource } from "./_ts-loader.mjs";
@@ -19,7 +20,7 @@ function setup(over = {}) {
   };
   let stops = 0;
   const ui = mountBrowserPanel(host, { account: "Work Google", native, win, onStop: () => { stops++; }, measure: () => ({ ...box, right: box.left + box.width, bottom: box.top + box.height }), ...over });
-  return { document, host, ui, calls, handlers, setBox: (b) => { box = b; }, stops: () => stops, click: (sel) => host.querySelector(sel).click() };
+  return { document, win, host, ui, calls, handlers, setBox: (b) => { box = b; }, stops: () => stops, click: (sel) => host.querySelector(sel).click() };
 }
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
@@ -127,4 +128,70 @@ test("a callback runs once when the card is closed", async () => {
   await t.ui.open("aaaaaaaa", "https://example.test/");
   await t.ui.close(); await t.ui.close();
   assert.equal(closed, 1);
+});
+
+test("the slot for the card is outside the scrolling chat, between it and the message box", () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const thread = html.indexOf("</main>"); const dock = html.indexOf('id="browser-dock"'); const footer = html.indexOf('<footer class="dock">');
+  assert.ok(thread > 0 && dock > thread && footer > dock, "after the scrolling thread, before the composer");
+  assert.match(html, /<div id="browser-dock" class="browser-dock"><\/div>/, "empty, so it takes no room until a card is put in it");
+  const css = readFileSync(new URL("../src/chatgpt-ui.css", import.meta.url), "utf8");
+  assert.match(css, /\.browser-dock:empty\s*\{\s*display:\s*none/);
+  assert.match(css, /\.browser-dock\s*\{[^}]*flex:\s*0 0 auto/);
+});
+
+test("the panel does not follow scrolling at all: there is nothing to follow", async () => {
+  const t = setup();
+  await t.ui.open("aaaaaaaa", "https://example.test/");
+  assert.equal(t.handlers.scroll, undefined);
+  assert.ok(t.handlers.resize, "it still reacts to the window changing size");
+});
+
+test("it reacts at once when the keyboard opens or the phone turns (the visual viewport changes)", async () => {
+  const t = setup();
+  const vv = {}; t.win.visualViewport = { addEventListener: (n, f) => { vv[n] = f; }, removeEventListener: (n) => { delete vv[n]; } };
+  await t.ui.open("aaaaaaaa", "https://example.test/");
+  t.setBox({ left: 10, top: 60, width: 300, height: 200 }); vv.resize();
+  await tick();
+  assert.deepEqual(t.calls.at(-1), ["move", { rect: { x: 10, y: 60, width: 300, height: 200 } }]);
+  await t.ui.close(); assert.equal(vv.resize, undefined, "the listener is removed when closed");
+});
+
+test("Hide view folds the browser away and keeps the card, Show view brings it back", async () => {
+  const t = setup();
+  await t.ui.open("aaaaaaaa", "https://example.test/");
+  const btn = t.host.querySelector(".bpanel-toggle");
+  assert.match(btn.textContent, /Hide/);
+  btn.click(); await tick();
+  assert.deepEqual(t.calls.at(-1), ["move", { rect: { x: 0, y: 0, width: 1, height: 1 } }]);
+  assert.match(btn.textContent, /Show/); assert.match(t.host.querySelector(".bpanel").className, /collapsed/);
+  assert.match(t.host.textContent, /Work Google/, "the account in use stays visible");
+  btn.click(); await tick();
+  assert.deepEqual(t.calls.at(-1), ["move", { rect: { x: 10, y: 100, width: 300, height: 260 } }]);
+  assert.doesNotMatch(t.host.querySelector(".bpanel").className, /collapsed/);
+});
+
+test("when Ultron needs the owner to do something in the browser, the view opens by itself; approvals show even when it is hidden", async () => {
+  const t = setup();
+  await t.ui.open("aaaaaaaa", "https://example.test/");
+  t.click(".bpanel-toggle"); await tick();
+  const a = t.ui.approve("Send", new AbortController().signal);
+  assert.ok(t.host.querySelector(".bpanel-ask"), "the question is in the card, not in the hidden view");
+  t.click(".bpanel-yes"); await a;
+  const w = t.ui.waitForOwner("Please sign in.", new AbortController().signal); await tick();
+  assert.doesNotMatch(t.host.querySelector(".bpanel").className, /collapsed/);
+  assert.deepEqual(t.calls.at(-1), ["move", { rect: { x: 10, y: 100, width: 300, height: 260 } }]);
+  t.click(".bpanel-continue"); await w;
+});
+
+test("if a menu or anything else is drawn over the card, the browser steps out of the way and comes back when it is clear", async () => {
+  const t = setup({ watchMs: 10 });
+  let covered = false;
+  t.document.elementFromPoint = () => (covered ? t.document.body : t.host.querySelector(".bpanel-view"));
+  await t.ui.open("aaaaaaaa", "https://example.test/");
+  covered = true; await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(t.calls.at(-1), ["move", { rect: { x: 0, y: 0, width: 1, height: 1 } }]);
+  covered = false; await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(t.calls.at(-1), ["move", { rect: { x: 10, y: 100, width: 300, height: 260 } }]);
+  await t.ui.close();
 });

@@ -22,9 +22,8 @@ export type ChatBrowserDeps = {
   log: AgentLog;
   /** The chat turn's own Stop. */
   signal: AbortSignal;
-  /** Where the card goes in the chat. */
+  /** The fixed slot above the message box where the card goes. */
   cardHost(): HTMLElement;
-  scrollHost?: HTMLElement | null;
   runner: { run: typeof runBrowserAgent; busy(): boolean };
   win?: PanelUiOptions["win"];
 };
@@ -39,6 +38,8 @@ function answerFor(r: RunResult): string {
 }
 
 export function createChatBrowser(d: ChatBrowserDeps): NonNullable<ChatToolsDeps["browser"]> {
+  /** The card of the latest task. A new task closes it first, so two panels are never stacked. */
+  let active: { close(): Promise<void> } | null = null;
   return {
     accounts: () => d.accounts(),
     available: () => d.availability(),
@@ -50,11 +51,14 @@ export function createChatBrowser(d: ChatBrowserDeps): NonNullable<ChatToolsDeps
       const wipeGuest = (): void => { void d.native.wipe({ accountId: GUEST_ACCOUNT.id }).catch(() => undefined); };
       if (d.runner.busy()) throw new Error("A browser task is already running.");
 
+      if (active) { const old = active; active = null; await old.close(); }
+
       const stop = new AbortController();
       const relay = (): void => stop.abort();
       if (d.signal.aborted) stop.abort(); else d.signal.addEventListener("abort", relay, { once: true });
 
-      const ui = mountBrowserPanel(d.cardHost(), { account: account.label, native: d.native, onStop: () => stop.abort(), scrollHost: d.scrollHost, ...(guest ? { onClose: wipeGuest } : {}), ...(d.win ? { win: d.win } : {}) });
+      const ui = mountBrowserPanel(d.cardHost(), { account: account.label, native: d.native, onStop: () => stop.abort(), ...(guest ? { onClose: wipeGuest } : {}), ...(d.win ? { win: d.win } : {}) });
+      active = ui;
       let listener: { remove(): Promise<void> | void } | null = null;
       const unlisten = (): void => { try { void listener?.remove(); } catch { /* nothing to remove */ } listener = null; };
       try {

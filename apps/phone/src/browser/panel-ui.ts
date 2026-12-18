@@ -1,7 +1,8 @@
 import type { BrowserNative, PanelRect } from "./browser-native";
 
 /**
- * The card in the chat that holds the browser panel while Ultron works: which account is in use, a Stop button, the placeholder the
+ * The card that holds the browser panel while Ultron works. It lives in a fixed slot above the message box, outside the scrolling chat,
+ * so the browser stays exactly where it is while the chat scrolls. It holds: which account is in use, a Stop button, the placeholder the
  * native browser panel is drawn over, and the two questions Ultron can put to the owner (approve this action? / your turn).
  * Everything shown is put on screen as plain text, never as HTML, because action names come from web pages.
  */
@@ -11,9 +12,10 @@ export type PanelUiOptions = {
   account: string;
   native: Pick<BrowserNative, "panelShow" | "panelMove" | "panelHide">;
   onStop(): void;
-  /** The scrolling area the card lives in; the panel is clipped to what is visible there. */
-  scrollHost?: HTMLElement | null;
-  win?: Pick<Window, "addEventListener" | "removeEventListener"> & { requestAnimationFrame?: (cb: () => void) => number };
+  win?: Pick<Window, "addEventListener" | "removeEventListener"> & {
+    requestAnimationFrame?: (cb: () => void) => number;
+    visualViewport?: { addEventListener(type: string, cb: () => void): void; removeEventListener(type: string, cb: () => void): void } | null;
+  };
   /** Test hook: where the placeholder is. */
   measure?: Measure;
   /** How often the card checks that it is still on screen and where it is. */
@@ -23,11 +25,12 @@ export type PanelUiOptions = {
 };
 
 const MIN_VISIBLE = 40;
+const HIDDEN: PanelRect = { x: 0, y: 0, width: 1, height: 1 };
 
 export function mountBrowserPanel(host: HTMLElement, opts: PanelUiOptions) {
   const doc = host.ownerDocument;
   const win = opts.win ?? (doc.defaultView as unknown as NonNullable<PanelUiOptions["win"]>);
-  let shown = false; let finished = false; let closed = false; let scheduled = false; let lastKey = ""; let watcher: ReturnType<typeof setInterval> | null = null;
+  let collapsed = false; let shown = false; let finished = false; let closed = false; let scheduled = false; let lastKey = ""; let watcher: ReturnType<typeof setInterval> | null = null;
   let ask: HTMLElement | null = null;
 
   const el = <K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] => {
@@ -37,8 +40,9 @@ export function mountBrowserPanel(host: HTMLElement, opts: PanelUiOptions) {
   const head = el("div", "bpanel-head");
   const who = el("span", "bpanel-acct", `Using: ${opts.account}`);
   const site = el("span", "bpanel-site");
+  const toggle = el("button", "bpanel-toggle", "Hide view"); toggle.setAttribute("type", "button");
   const stop = el("button", "bpanel-stop", "Stop"); stop.setAttribute("type", "button");
-  head.append(who, site, stop);
+  head.append(who, site, toggle, stop);
   const view = el("div", "bpanel-view");
   const status = el("div", "bpanel-status");
   root.append(head, view, status);
@@ -46,18 +50,21 @@ export function mountBrowserPanel(host: HTMLElement, opts: PanelUiOptions) {
 
   const measure: Measure = opts.measure ?? (() => view.getBoundingClientRect());
 
-  /** Where to draw the panel: the placeholder, cut to the visible part of the chat. Too little visible means a one-pixel panel. */
+  /** True when something else on the page is drawn over the card (a menu, a sheet), which the native browser would otherwise hide. */
+  function covered(m: ReturnType<Measure>): boolean {
+    const at = (doc as unknown as { elementFromPoint?: (x: number, y: number) => Element | null }).elementFromPoint;
+    if (typeof at !== "function") return false;
+    const points: Array<[number, number]> = [[(m.left + m.right) / 2, (m.top + m.bottom) / 2], [m.left + 12, m.top + 12], [m.right - 12, m.bottom - 12]];
+    return points.some(([x, y]) => { const hit = at.call(doc, x, y); return !!hit && !root.contains(hit); });
+  }
+
+  /** Where to draw the panel: over the placeholder. Folded away, too small to be useful, or covered by something else: a one-pixel panel. */
   function rect(): PanelRect {
+    if (collapsed) return HIDDEN;
     const m = measure();
-    let { left, top, right, bottom } = m;
-    const h = opts.scrollHost;
-    if (h && typeof h.getBoundingClientRect === "function") {
-      const v = h.getBoundingClientRect();
-      left = Math.max(left, v.left); top = Math.max(top, v.top); right = Math.min(right, v.right); bottom = Math.min(bottom, v.bottom);
-    }
-    const width = right - left; const height = bottom - top;
-    if (width < MIN_VISIBLE || height < MIN_VISIBLE) return { x: 0, y: 0, width: 1, height: 1 };
-    return { x: Math.max(0, Math.round(left)), y: Math.max(0, Math.round(top)), width: Math.round(width), height: Math.round(height) };
+    const width = m.right - m.left; const height = m.bottom - m.top;
+    if (width < MIN_VISIBLE || height < MIN_VISIBLE || covered(m)) return HIDDEN;
+    return { x: Math.max(0, Math.round(m.left)), y: Math.max(0, Math.round(m.top)), width: Math.round(width), height: Math.round(height) };
   }
 
   const sync = (): void => {
@@ -73,8 +80,25 @@ export function mountBrowserPanel(host: HTMLElement, opts: PanelUiOptions) {
     };
     if (win?.requestAnimationFrame) win.requestAnimationFrame(run); else setTimeout(run, 16);
   };
-  const follow = (): void => { win?.addEventListener("resize", sync); opts.scrollHost?.addEventListener("scroll", sync); };
-  const unfollow = (): void => { win?.removeEventListener("resize", sync); opts.scrollHost?.removeEventListener("scroll", sync); };
+  // The card does not scroll with the chat, so only changes of the window itself matter: rotating, the keyboard opening or closing.
+  const follow = (): void => {
+    win?.addEventListener("resize", sync); win?.addEventListener("orientationchange", sync);
+    win?.visualViewport?.addEventListener("resize", sync); win?.visualViewport?.addEventListener("scroll", sync);
+  };
+  const unfollow = (): void => {
+    win?.removeEventListener("resize", sync); win?.removeEventListener("orientationchange", sync);
+    win?.visualViewport?.removeEventListener("resize", sync); win?.visualViewport?.removeEventListener("scroll", sync);
+  };
+
+  /** Folds the browser view away (the card, the account and the questions stay) or brings it back. */
+  function setCollapsed(on: boolean): void {
+    if (collapsed === on) return;
+    collapsed = on;
+    root.className = on ? "bpanel collapsed" : "bpanel";
+    toggle.textContent = on ? "Show view" : "Hide view";
+    lastKey = ""; sync();
+  }
+  toggle.addEventListener("click", () => setCollapsed(!collapsed));
 
   async function close(): Promise<void> {
     if (closed) return;
@@ -112,13 +136,15 @@ export function mountBrowserPanel(host: HTMLElement, opts: PanelUiOptions) {
       shown = true; follow();
       // If the chat is redrawn the card disappears with it, and a native panel must never be left floating on its own. The same check
       // follows the card when another screen covers it.
-      watcher = setInterval(() => { if (!root.isConnected) void close(); else sync(); }, opts.watchMs ?? 500);
+      watcher = setInterval(() => { if (!root.isConnected) void close(); else sync(); }, opts.watchMs ?? 250);
       (watcher as unknown as { unref?: () => void }).unref?.();
     },
     approve: (summary: string, signal: AbortSignal): Promise<boolean> =>
       question<boolean>(`Ultron wants to: ${summary}`, [{ cls: "bpanel-yes", label: "Approve", value: true }, { cls: "bpanel-no", label: "Decline", value: false }], false, signal),
-    waitForOwner: (text: string, signal: AbortSignal): Promise<"continue" | "stop"> =>
-      question<"continue" | "stop">(text, [{ cls: "bpanel-continue", label: "Continue", value: "continue" }, { cls: "bpanel-no", label: "Stop", value: "stop" }], "stop", signal),
+    waitForOwner: (text: string, signal: AbortSignal): Promise<"continue" | "stop"> => {
+      setCollapsed(false); // the owner has to be able to see the page to do his part
+      return question<"continue" | "stop">(text, [{ cls: "bpanel-continue", label: "Continue", value: "continue" }, { cls: "bpanel-no", label: "Stop", value: "stop" }], "stop", signal);
+    },
     /** Shows which site the panel is on: the site only, never the rest of the address. */
     setPage(url: string, _title?: string): void {
       let host = "";
