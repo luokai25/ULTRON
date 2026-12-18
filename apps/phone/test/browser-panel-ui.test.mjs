@@ -111,3 +111,20 @@ test("if the card is covered or hidden (another screen opens), the panel shrinks
   assert.deepEqual(t.calls.at(-1), ["move", { rect: { x: 10, y: 100, width: 300, height: 260 } }]);
   await t.ui.close();
 });
+
+test("the card shows which site the panel is on (the site only, never the rest of the address)", () => {
+  const t = setup();
+  t.ui.setPage("https://shop.example.test/cart?session=SECRET#frag", "Cart");
+  assert.match(t.host.querySelector(".bpanel-site").textContent, /shop\.example\.test/);
+  assert.doesNotMatch(t.host.textContent, /SECRET|session|cart/i);
+  t.ui.setPage("", ""); assert.equal(t.host.querySelector(".bpanel-site").textContent, "");
+  t.ui.setPage("javascript:alert(1)", ""); assert.equal(t.host.querySelector(".bpanel-site").textContent, "");
+});
+
+test("a callback runs once when the card is closed", async () => {
+  let closed = 0;
+  const t = setup({ onClose: () => { closed++; } });
+  await t.ui.open("aaaaaaaa", "https://example.test/");
+  await t.ui.close(); await t.ui.close();
+  assert.equal(closed, 1);
+});

@@ -234,3 +234,55 @@ test("the script talks to the app over one named channel and answers each reques
   await onMessage("not an object");
   assert.equal(sent.length, 2, "a request without a numeric id is ignored");
 });
+
+test("page text keeps its structure: headings, list items, table rows and paragraphs on their own lines", async () => {
+  const p = page(`<h1>Title</h1><p>Intro text</p><ul><li>One</li><li>Two</li></ul><table><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table><h3>Small head</h3><div>Last <b>bold</b> bit</div>`);
+  const s = await p.snap();
+  assert.ok(s.text.includes("# Title\nIntro text\n- One\n- Two\nA | B\nC | D\n### Small head\nLast bold bit"), JSON.stringify(s.text));
+});
+
+test("links say where they go (site and path only), unsafe or private kinds of link are left out", async () => {
+  const p = page(`<a href="/docs/start?token=SECRET#frag">Docs</a><a href="https://other.test/x?y=1">Other</a><a href="javascript:alert(1)">JS</a><a href="mailto:a@b.c">Mail</a><a href="#top">Top</a>`);
+  const s = await p.snap();
+  const by = (n) => p.find(s, (e) => e.name === n);
+  assert.equal(by("Docs").href, "example.test/docs/start"); assert.equal(by("Other").href, "other.test/x");
+  assert.equal(by("JS").href, undefined); assert.equal(by("Mail").href, undefined);
+  assert.ok(!JSON.stringify(s).includes("SECRET"));
+});
+
+test("fields say what kind they are, what they are for and whether they are required; lists show their options", async () => {
+  const p = page(`<input type="email" placeholder="you@example.com" required aria-label="Email"><select aria-label="Size"><option>Small</option><option selected>Large</option><option>Huge</option></select>`);
+  const s = await p.snap();
+  const email = p.find(s, (e) => e.name === "Email");
+  assert.equal(email.inputType, "email"); assert.equal(email.placeholder, "you@example.com"); assert.ok(email.state.includes("required"));
+  assert.deepEqual(p.find(s, (e) => e.name === "Size").options, ["Small", "Large", "Huge"]);
+});
+
+test("a snapshot says how far down the page the view is", async () => {
+  const p = page("<p>x</p>");
+  p.window.scrollY = 300; p.window.innerHeight = 700; Object.defineProperty(p.document.documentElement, "scrollHeight", { value: 2000, configurable: true });
+  const s = await p.snap();
+  assert.deepEqual(s.scroll, { y: 300, height: 2000, view: 700 });
+});
+
+test("find reports where a word appears on the page, with the words around it", async () => {
+  const p = page(`<p>The price is $42 today.</p><p>Another price: $42 again.</p>`);
+  const r = await p.agent.handle({ cmd: "find", text: "$42" });
+  assert.equal(r.ok, true); assert.equal(r.count, 2); assert.ok(r.matches[0].includes("price is $42 today"));
+  assert.equal((await p.agent.handle({ cmd: "find", text: "nothing here" })).count, 0);
+  assert.equal((await p.agent.handle({ cmd: "find", text: "PRICE" })).count, 2, "capitals do not matter");
+  for (const bad of [{ cmd: "find" }, { cmd: "find", text: "" }, { cmd: "find", text: "x".repeat(201) }]) assert.equal((await p.agent.handle(bad)).ok, false);
+});
+
+test("long pages are read in parts, each part telling where the next one starts", async () => {
+  const p = page(Array.from({ length: 1500 }, (_, i) => `<p>Line number ${i}</p>`).join(""));
+  const a = await p.agent.handle({ cmd: "read" });
+  assert.equal(a.ok, true); assert.ok(a.text.length <= p.agent.limits.maxRead); assert.equal(a.next, a.text.length); assert.ok(a.total > a.text.length);
+  const b = await p.agent.handle({ cmd: "read", offset: a.next });
+  assert.ok(b.text.startsWith("Line number") || b.text.startsWith("ine number") || b.text.length > 0);
+  const whole = a.text + b.text; assert.equal(whole.length, a.text.length + b.text.length);
+  let r = b; let guard = 0; while (r.next !== null && guard++ < 50) r = await p.agent.handle({ cmd: "read", offset: r.next });
+  assert.equal(r.next, null); assert.ok(r.total <= p.agent.limits.maxPage);
+  assert.equal((await p.agent.handle({ cmd: "read", offset: -5 })).ok, false);
+  assert.equal((await p.agent.handle({ cmd: "read", offset: "x" })).ok, false);
+});

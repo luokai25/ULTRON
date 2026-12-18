@@ -1,7 +1,7 @@
 /*
  * Ultron page agent (content script, built into the app).
  *
- * Answers a FIXED list of commands from the app: snapshot, click, type, select, scroll, wait, read. Nothing here is reachable
+ * Answers a FIXED list of commands from the app: snapshot, click, type, select, scroll, wait, read, find. Nothing here is reachable
  * from the page: it is an isolated content script, it registers no page-visible functions, and it only answers the app over the
  * native channel it opened itself. It never reads cookies, storage or the network, and it never reports the value of a password,
  * code or card field. Whether an action is allowed is decided by the app (the safety policy), not here, except that protected
@@ -10,7 +10,8 @@
 (function (root) {
   "use strict";
 
-  var LIMITS = { maxElements: 150, maxName: 80, maxText: 4000, maxRead: 6000, maxType: 2000, maxWaitMs: 10000 };
+  var LIMITS = { maxElements: 200, maxName: 80, maxText: 6000, maxRead: 6000, maxPage: 80000, maxType: 2000, maxWaitMs: 10000, maxFind: 200, maxOptions: 15 };
+  var BLOCK = { P: 1, DIV: 1, SECTION: 1, ARTICLE: 1, MAIN: 1, HEADER: 1, FOOTER: 1, NAV: 1, ASIDE: 1, UL: 1, OL: 1, LI: 1, TABLE: 1, TR: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1, BLOCKQUOTE: 1, PRE: 1, FORM: 1, FIELDSET: 1, DL: 1, DT: 1, DD: 1, BR: 1, HR: 1, FIGURE: 1, FIGCAPTION: 1, DETAILS: 1, SUMMARY: 1, CAPTION: 1, THEAD: 1, TBODY: 1, TFOOT: 1 };
   var PROTECTED_WORDS = /pass(word|code|phrase)|one[\s_-]?time|\botp\b|2fa|two[\s_-]?factor|verification[\s_-]?code|security[\s_-]?code|card[\s_-]?(number|no)|cvv|cvc|cvn|credit[\s_-]?card|\bpin\b|\bssn\b|social[\s_-]?security/i;
   var INTERACTIVE = 'a[href],button,input,select,textarea,[contenteditable="true"],[contenteditable=""],[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="option"],[role="textbox"],[role="combobox"]';
   var SKIP_TEXT = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, TEXTAREA: 1, INPUT: 1, SELECT: 1, OPTION: 1, SVG: 1, IFRAME: 1 };
@@ -104,23 +105,50 @@
       return id;
     }
 
+    /*
+     * The visible text of the page with its structure kept: headings as "# ...", list items as "- ...", table cells joined with " | ",
+     * and every block on its own line. Scripts, styles, hidden things and the contents of fields are left out.
+     */
     function pageText(cap) {
-      var out = [], len = 0, truncated = false;
-      (function walk(node) {
-        if (truncated) return;
+      var buf = "", truncated = false, limit = cap * 2 + 200;
+      function nl() { if (buf && buf.charAt(buf.length - 1) !== "\n") buf += "\n"; }
+      function walk(node) {
         for (var c = node.firstChild; c; c = c.nextSibling) {
-          if (truncated) return;
+          if (buf.length > limit) { truncated = true; return; }
           if (c.nodeType === 3) {
-            var s = clip(c.nodeValue, cap);
-            if (s) { out.push(s); len += s.length + 1; if (len > cap) { truncated = true; return; } }
+            var s = String(c.nodeValue || "").replace(/\s+/g, " ");
+            if (!s.trim()) { if (buf && !/[\s]$/.test(buf)) buf += " "; continue; }
+            if (/^\s/.test(s) && buf && !/[\s]$/.test(buf)) buf += " ";
+            buf += s.replace(/^\s+/, "");
           } else if (c.nodeType === 1 && !SKIP_TEXT[tag(c)] && !hiddenSelf(c)) {
+            var t = tag(c), level = /^H[1-6]$/.test(t) ? Number(t.charAt(1)) : 0;
+            if (BLOCK[t]) nl();
+            if (level) { var hashes = ""; for (var i = 0; i < level; i++) hashes += "#"; buf += hashes + " "; }
+            else if (t === "LI") buf += "- ";
+            else if (t === "TD" || t === "TH") { if (buf && buf.charAt(buf.length - 1) !== "\n") buf = buf.replace(/\s+$/, "") + " | "; }
             walk(c);
+            if (BLOCK[t]) nl();
           }
         }
-      })(doc.body || doc.documentElement);
-      var text = out.join(" ");
+      }
+      walk(doc.body || doc.documentElement);
+      var lines = buf.split("\n"), out = [];
+      for (var j = 0; j < lines.length; j++) { var line = lines[j].replace(/\s+/g, " ").replace(/\s*\|\s*$/, "").trim(); if (line && line !== "#" && line !== "-") out.push(line); }
+      var text = out.join("\n");
       if (text.length > cap) { text = text.slice(0, cap); truncated = true; }
       return { text: text, truncated: truncated };
+    }
+
+    /** Where a link goes: the site and path only, never the query or fragment. Only ordinary web links. */
+    function linkTarget(el) {
+      var raw = attr(el, "href");
+      if (!raw || raw.charAt(0) === "#") return "";
+      try {
+        var base = String(win.location && win.location.href || "https://invalid.test/");
+        var u = new URL(raw, base);
+        if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+        return clip(u.host + u.pathname, 90);
+      } catch (e) { return ""; }
     }
 
     function pageUrl() {
@@ -141,7 +169,16 @@
         if (prot) state.push("protected");
         if (isDisabled(el)) state.push("disabled");
         if (el.checked === true || attr(el, "aria-checked") === "true") state.push("checked");
+        if (el.hasAttribute && el.hasAttribute("required")) state.push("required");
         var item = { id: idFor(el), role: roleOf(el), name: nameOf(el), state: state };
+        if (tag(el) === "A") { var dest = linkTarget(el); if (dest) item.href = dest; }
+        if (tag(el) === "INPUT") { var it = attr(el, "type").toLowerCase(); if (it && it !== "text") item.inputType = it; }
+        if ((tag(el) === "INPUT" || tag(el) === "TEXTAREA") && attr(el, "placeholder")) item.placeholder = clip(attr(el, "placeholder"), 60);
+        if (tag(el) === "SELECT") {
+          var opts = el.querySelectorAll("option"), labels = [];
+          for (var oi = 0; oi < opts.length && labels.length < LIMITS.maxOptions; oi++) labels.push(clip(opts[oi].textContent, 40));
+          item.options = labels;
+        }
         if (!prot && (tag(el) === "INPUT" || tag(el) === "TEXTAREA" || tag(el) === "SELECT")) {
           var ty = attr(el, "type").toLowerCase();
           if (ty !== "checkbox" && ty !== "radio" && ty !== "submit" && ty !== "button" && ty !== "reset" && ty !== "image") {
@@ -152,7 +189,10 @@
       }
       var pt = pageText(LIMITS.maxText);
       var title = ""; try { title = clip(doc.title, 120); } catch (e) { title = ""; }
-      return { ok: true, source: "page", url: pageUrl(), title: title, elements: elements, text: pt.text, truncated: truncated || pt.truncated };
+      var snapshotResult = { ok: true, source: "page", url: pageUrl(), title: title, elements: elements, text: pt.text, truncated: truncated || pt.truncated };
+      var docEl = doc.documentElement, sy = win.scrollY, ih = win.innerHeight, sh = docEl && docEl.scrollHeight;
+      if (typeof sy === "number" && typeof ih === "number" && typeof sh === "number") snapshotResult.scroll = { y: Math.round(sy), height: Math.round(sh), view: Math.round(ih) };
+      return snapshotResult;
     }
 
     function target(msg) {
@@ -235,11 +275,11 @@
 
     function cmdWait(msg) {
       var ms = typeof msg.ms === "number" && isFinite(msg.ms) ? Math.max(0, Math.min(LIMITS.maxWaitMs, msg.ms)) : 1000;
-      var text = typeof msg.text === "string" && msg.text ? msg.text.toLowerCase() : "";
+      var text = typeof msg.text === "string" && msg.text ? msg.text.replace(/\s+/g, " ").toLowerCase() : "";
       return new Promise(function (resolve) {
         var start = Date.now();
         (function poll() {
-          if (text && pageText(200000).text.toLowerCase().indexOf(text) >= 0) return resolve({ ok: true, found: true });
+          if (text && pageText(LIMITS.maxPage).text.replace(/\s+/g, " ").toLowerCase().indexOf(text) >= 0) return resolve({ ok: true, found: true });
           if (Date.now() - start >= ms) return resolve({ ok: true, found: !text });
           setTimeout(poll, 25);
         })();
@@ -247,17 +287,49 @@
     }
 
     function cmdRead(msg) {
-      if (msg.id === undefined) { var p = pageText(LIMITS.maxRead); return { ok: true, source: "page", text: p.text, truncated: p.truncated }; }
-      var t = target(msg); if (t.err) return fail(t.err);
-      var el = t.el;
-      if (!isVisible(el)) return fail("not_visible");
-      if (isProtected(el)) return fail("protected_field");
-      var tg = tag(el), text = (tg === "INPUT" || tg === "TEXTAREA" || tg === "SELECT") ? String(el.value == null ? "" : el.value) : String(el.textContent || "");
-      var s = clip(text, LIMITS.maxRead + 1);
-      return { ok: true, source: "page", text: s.slice(0, LIMITS.maxRead), truncated: s.length > LIMITS.maxRead };
+      var offset = 0;
+      if (msg.offset !== undefined) {
+        if (typeof msg.offset !== "number" || !isFinite(msg.offset) || msg.offset < 0 || msg.offset > LIMITS.maxPage) return fail("bad_arguments");
+        offset = Math.floor(msg.offset);
+      }
+      var full;
+      if (msg.id === undefined) { full = pageText(LIMITS.maxPage).text; }
+      else {
+        var t = target(msg); if (t.err) return fail(t.err);
+        var el = t.el;
+        if (!isVisible(el)) return fail("not_visible");
+        if (isProtected(el)) return fail("protected_field");
+        var tg = tag(el);
+        full = (tg === "INPUT" || tg === "TEXTAREA" || tg === "SELECT") ? String(el.value == null ? "" : el.value) : String(el.textContent || "").replace(/[ \t]+/g, " ").replace(/\s*\n\s*/g, "\n").trim();
+        if (full.length > LIMITS.maxPage) full = full.slice(0, LIMITS.maxPage);
+      }
+      var part = full.slice(offset, offset + LIMITS.maxRead), end = offset + part.length;
+      return { ok: true, source: "page", text: part, total: full.length, next: end < full.length ? end : null, truncated: end < full.length };
     }
 
-    var COMMANDS = { snapshot: snapshot, click: cmdClick, type: cmdType, select: cmdSelect, scroll: cmdScroll, wait: cmdWait, read: cmdRead };
+    /** Where a word appears, with the words around it. The first place is scrolled into view. */
+    function cmdFind(msg) {
+      if (typeof msg.text !== "string" || !msg.text || msg.text.length > LIMITS.maxFind) return fail("bad_arguments");
+      var hay = pageText(LIMITS.maxPage).text.replace(/\s+/g, " "), low = hay.toLowerCase(), needle = msg.text.replace(/\s+/g, " ").toLowerCase();
+      var matches = [], count = 0, from = 0, at;
+      while ((at = low.indexOf(needle, from)) >= 0) {
+        count++;
+        if (matches.length < 8) matches.push(clip(hay.slice(Math.max(0, at - 60), at + needle.length + 60), 160));
+        from = at + needle.length;
+        if (count >= 500) break;
+      }
+      if (count) {
+        var w = doc.createTreeWalker ? doc.createTreeWalker(doc.body, 4) : null;
+        for (var n = w && w.nextNode(); n; n = w.nextNode()) {
+          var p = n.parentNode;
+          if (!p || SKIP_TEXT[tag(p)] || !isVisible(p)) continue;
+          if (String(n.nodeValue || "").replace(/\s+/g, " ").toLowerCase().indexOf(needle) >= 0) { if (typeof p.scrollIntoView === "function") { try { p.scrollIntoView({ block: "center" }); } catch (e) { /* ignore */ } } break; }
+        }
+      }
+      return { ok: true, source: "page", count: count, matches: matches };
+    }
+
+    var COMMANDS = { snapshot: snapshot, click: cmdClick, type: cmdType, select: cmdSelect, scroll: cmdScroll, wait: cmdWait, read: cmdRead, find: cmdFind };
 
     function handle(msg) {
       try {

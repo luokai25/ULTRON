@@ -27,7 +27,9 @@ final class UltronBrowserAgent {
     static final String NATIVE_APP = "ultronagent";
     /** Longer than the longest wait the extension allows (10 s), but not open-ended. */
     static final long AGENT_TIMEOUT_MS = 15000L;
-    private static final Set<String> COMMANDS = new HashSet<>(Arrays.asList("snapshot", "click", "type", "select", "scroll", "wait", "read"));
+    /** A page that has not finished loading after this long is read anyway (some pages never stop loading). */
+    static final long LOADING_GRACE_MS = 12000L;
+    private static final Set<String> COMMANDS = new HashSet<>(Arrays.asList("snapshot", "click", "type", "select", "scroll", "wait", "read", "find"));
 
     interface Reply {
         void done(JSONObject result);
@@ -38,6 +40,7 @@ final class UltronBrowserAgent {
     private final Handler main = new Handler(Looper.getMainLooper());
     private WebExtension.Port port;
     private boolean visible = false;
+    private long loadingSince = 0L;
     private int nextId = 1;
     private int pendingId = 0;
     private Reply pendingReply;
@@ -63,6 +66,15 @@ final class UltronBrowserAgent {
         session.getWebExtensionController().setMessageDelegate(ext, new Messages(), NATIVE_APP);
     }
 
+    /** A page is loading (or about to): the page that is going away must not be read as if it were the new one. */
+    void loading(boolean on) {
+        loadingSince = on ? System.currentTimeMillis() : 0L;
+    }
+
+    private boolean isLoading() {
+        return loadingSince != 0L && System.currentTimeMillis() - loadingSince < LOADING_GRACE_MS;
+    }
+
     void setVisible(boolean on) {
         visible = on;
         if (!on) reset("panel_hidden");
@@ -82,7 +94,7 @@ final class UltronBrowserAgent {
     void run(JSONObject raw, Reply reply) {
         if (!visible) { reply.done(failure("panel_hidden")); return; }
         if (pendingReply != null) { reply.done(failure("busy")); return; }
-        if (port == null) { reply.done(failure("page_not_ready")); return; }
+        if (port == null || isLoading()) { reply.done(failure("page_not_ready")); return; }
         JSONObject command = buildCommand(raw);
         if (command == null) { reply.done(failure("bad_command")); return; }
         final int id = nextId++;
@@ -134,6 +146,11 @@ final class UltronBrowserAgent {
                 double by = in.optDouble("by", Double.NaN);
                 if (Double.isNaN(by) || Double.isInfinite(by)) return null;
                 out.put("by", Math.max(-5000d, Math.min(5000d, by)));
+            }
+            if (in.has("offset")) {
+                double offset = in.optDouble("offset", Double.NaN);
+                if (Double.isNaN(offset) || Double.isInfinite(offset) || offset < 0d || offset > 80000d) return null;
+                out.put("offset", (int) offset);
             }
             if (in.has("ms")) {
                 double ms = in.optDouble("ms", Double.NaN);

@@ -653,3 +653,5 @@ progress { width:100%; accent-color:var(--accent); }
 .bpanel-status{padding:0 14px;font-size:13px;color:var(--text-secondary);overflow-wrap:anywhere}
 .bpanel-status:not(:empty){padding:10px 14px}
 .bpanel-status[data-kind="failed"]{color:var(--danger)}
+.bpanel-site{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--text-secondary);text-align:right}
+.bpanel-site:empty{display:none}

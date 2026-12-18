@@ -17,12 +17,13 @@ test("a request to use the browser is handed to the browser agent and its summar
 test("with several accounts it asks which one instead of guessing", async () => {
   let ran = false;
   const out = await ct.gatherToolContext("open the browser and read the news", [], base({ browser: { accounts: () => [work, home], available: async () => ({ available: true }), run: async () => { ran = true; return "x"; } } }));
-  assert.equal(ran, false); assert.match(out.directAnswer, /Which account/); assert.match(out.directAnswer, /Work Google/); assert.match(out.directAnswer, /Home/);
+  assert.equal(ran, false); assert.match(out.directAnswer, /Which account/); assert.match(out.directAnswer, /Work Google/); assert.match(out.directAnswer, /Home/); assert.match(out.directAnswer, /guest/i);
 });
 
-test("with no accounts it says how to add one", async () => {
-  const out = await ct.gatherToolContext("use the browser to open example.com", [], base({ browser: { accounts: () => [], available: async () => ({ available: true }), run: async () => "x" } }));
-  assert.match(out.directAnswer, /Accounts & Browser/);
+test("with no accounts the browser is used as a guest", async () => {
+  const runs = [];
+  const out = await ct.gatherToolContext("use the browser to open example.com", [], base({ browser: { accounts: () => [], available: async () => ({ available: true }), run: async (req) => { runs.push(req); return "Opened."; } } }));
+  assert.equal(out.directAnswer, "Opened."); assert.match(runs[0].account.label, /Guest/);
 });
 
 test("if this phone cannot run the browser, it says so", async () => {

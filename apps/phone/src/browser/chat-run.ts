@@ -2,6 +2,8 @@ import { extractUrls } from "../connectors/chat-tools";
 import type { ChatToolsDeps } from "../connectors/chat-tools";
 import { startUrl, type BrowserAccount } from "./accounts";
 import { runBrowserAgent, type AgentLog, type RunResult } from "./agent";
+import { engineFor } from "./agent-policy";
+import { GUEST_ACCOUNT } from "./intent";
 import type { BrowserNative } from "./browser-native";
 import { mountBrowserPanel, type PanelUiOptions } from "./panel-ui";
 
@@ -41,18 +43,26 @@ export function createChatBrowser(d: ChatBrowserDeps): NonNullable<ChatToolsDeps
     accounts: () => d.accounts(),
     available: () => d.availability(),
     async run({ goal, account: wanted }): Promise<string> {
-      const account = d.accounts().find((a) => a.id === wanted.id);
-      if (!account) throw new Error("That account was not found.");
+      const guest = wanted.id === GUEST_ACCOUNT.id;
+      const found = guest ? undefined : d.accounts().find((a) => a.id === wanted.id);
+      if (!guest && !found) throw new Error("That account was not found.");
+      const account: { id: string; label: string; provider: string; lastUrl?: string } = guest ? { id: GUEST_ACCOUNT.id, label: GUEST_ACCOUNT.label, provider: "guest" } : found!;
+      const wipeGuest = (): void => { void d.native.wipe({ accountId: GUEST_ACCOUNT.id }).catch(() => undefined); };
       if (d.runner.busy()) throw new Error("A browser task is already running.");
 
       const stop = new AbortController();
       const relay = (): void => stop.abort();
       if (d.signal.aborted) stop.abort(); else d.signal.addEventListener("abort", relay, { once: true });
 
-      const ui = mountBrowserPanel(d.cardHost(), { account: account.label, native: d.native, onStop: () => stop.abort(), scrollHost: d.scrollHost, ...(d.win ? { win: d.win } : {}) });
+      const ui = mountBrowserPanel(d.cardHost(), { account: account.label, native: d.native, onStop: () => stop.abort(), scrollHost: d.scrollHost, ...(guest ? { onClose: wipeGuest } : {}), ...(d.win ? { win: d.win } : {}) });
+      let listener: { remove(): Promise<void> | void } | null = null;
+      const unlisten = (): void => { try { void listener?.remove(); } catch { /* nothing to remove */ } listener = null; };
       try {
-        await ui.open(account.id, extractUrls(goal)[0] ?? account.lastUrl ?? startUrl(account, "account"));
-      } catch (e) { await ui.close(); d.signal.removeEventListener("abort", relay); throw e; }
+        if (guest) await d.native.wipe({ accountId: GUEST_ACCOUNT.id }).catch(() => undefined);
+        const first = extractUrls(goal)[0] ?? (guest ? "https://duckduckgo.com/" : account.lastUrl ?? startUrl(found!, "account"));
+        await ui.open(account.id, first);
+        if (typeof d.native.addListener === "function") listener = await d.native.addListener("pageChanged", (page) => ui.setPage(page.url, page.title)).catch(() => null);
+      } catch (e) { unlisten(); await ui.close(); d.signal.removeEventListener("abort", relay); throw e; }
 
       let result: RunResult;
       try {
@@ -61,10 +71,10 @@ export function createChatBrowser(d: ChatBrowserDeps): NonNullable<ChatToolsDeps
           ask: (prompt, signal) => d.complete([{ role: "system", content: prompt.system }, { role: "user", content: prompt.user }], 500, signal, "light"),
           approve: (req, signal) => ui.approve(req.summary, signal),
           waitForOwner: (question, signal) => ui.waitForOwner(question, signal),
-          log: d.log, account: { id: account.id, label: account.label }, signal: stop.signal,
+          log: d.log, account: { id: account.id, label: account.label }, signal: stop.signal, searchEngine: engineFor(account.provider),
         });
       } catch (e) { await ui.close(); throw e; }
-      finally { d.signal.removeEventListener("abort", relay); }
+      finally { d.signal.removeEventListener("abort", relay); unlisten(); }
       ui.finish(answerFor(result), result.status);
       return answerFor(result);
     },

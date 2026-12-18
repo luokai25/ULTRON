@@ -112,7 +112,7 @@ test("the web layer and the native plugin agree on the plugin name and the metho
   }
 });
 
-const COMMANDS = ["click", "read", "scroll", "select", "snapshot", "type", "wait"];
+const COMMANDS = ["click", "find", "read", "scroll", "select", "snapshot", "type", "wait"];
 
 test("only the extension built into the app is installed, from the app's own files, and nothing else", () => {
   const a = code(agent);
@@ -144,7 +144,7 @@ test("the command list is fixed, and the same on the app side as in the extensio
   assert.deepEqual([...keys.matchAll(/(\w+):/g)].map((m) => m[1]).sort(), COMMANDS);
   assert.ok(java.length > 0);
   assert.match(code(agent), /buildCommand\(/, "a command is rebuilt from known fields only, so nothing else passes through");
-  for (const key of ["cmd", "id", "text", "submit", "value", "to", "by", "ms"]) assert.match(code(agent), new RegExp(`"${key}"`), key);
+  for (const key of ["cmd", "id", "text", "submit", "value", "to", "by", "ms", "offset"]) assert.match(code(agent), new RegExp(`"${key}"`), key);
 });
 
 test("commands run only while the panel is on screen, one at a time, each with a time limit", () => {
@@ -185,10 +185,35 @@ test("page contents are never written to the log, and only the address (no query
 
 test("the web layer and the plugin agree on the panel and agent methods; only the app's own screen can call them", () => {
   const ts = read("src/browser/browser-native.ts");
-  for (const method of ["panelShow", "panelMove", "panelHide", "agent"]) {
+  for (const method of ["panelShow", "panelMove", "panelHide", "panelNavigate", "panelHistory", "agent"]) {
     assert.match(ts, new RegExp(`${method}\\(`), `${method} is declared for the web layer`);
     assert.match(plugin, new RegExp(`@PluginMethod\\s+public void ${method}\\(PluginCall call\\)`), `${method} exists in the plugin`);
   }
   assert.match(ts, /pageChanged/);
   assert.match(code(plugin), /contextIdFor\(/, "the panel is opened only for a valid account id");
+});
+
+test("the agent can only go to ordinary public https addresses, never to the phone's own network", () => {
+  const p = code(panel);
+  assert.match(p, /static boolean isSafeNavigation\(/); assert.match(p, /startsWith\("https:\/\/"\)/);
+  assert.match(p, /static boolean isPrivateHost\(/);
+  for (const needle of ["localhost", ".local", ".internal", ".lan", ".home.arpa"]) assert.ok(p.includes(needle), needle);
+  assert.match(p, /\^\[a-z\]\{2,\}\$/, "the last part of the name must be real letters, so no IP address in any spelling (127.x, 10.x, 192.168.x, 169.254.x, decimal, hex) gets through");
+  assert.match(p, /!host\.contains\("\."\)/, "a name with no dot is not a public site");
+  assert.match(p, /host\.contains\(":"\)/, "IPv6 addresses are refused");
+  assert.match(p, /@/, "an address with a user name in it is refused");
+  assert.match(p, /isPrivateHost\(/);
+  // pages that are already open cannot send the panel to such an address either
+  assert.match(p, /isAllowedNavigation\(request\.uri\)\s*&&\s*!?isPrivateRequest\(request\.uri\)|isAllowedNavigation\(request\.uri\)\s*&&\s*isPublicRequest\(request\.uri\)/);
+  const pl = code(plugin);
+  assert.match(pl, /public void panelNavigate\(PluginCall call\)/); assert.match(pl, /isSafeNavigation\(/);
+  assert.match(pl, /public void panelHistory\(PluginCall call\)/);
+  for (const action of ["back", "forward", "reload"]) assert.match(pl, new RegExp(`"${action}"`), action);
+});
+
+test("while a page is loading the agent answers page_not_ready instead of reading the page that is going away", () => {
+  const a = code(agent); const p = code(panel);
+  assert.match(a, /LOADING_GRACE_MS\s*=\s*\d+/); assert.match(a, /void loading\(boolean/);
+  assert.match(p, /agent\.loading\(true\)/); assert.match(p, /agent\.loading\(false\)/);
+  assert.match(p, /onPageStart\(/); assert.match(p, /onPageStop\(/);
 });

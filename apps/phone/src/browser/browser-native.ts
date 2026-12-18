@@ -12,7 +12,8 @@ export type AgentCommand =
   | { cmd: "scroll"; to: "top" | "bottom" }
   | { cmd: "scroll"; by: number }
   | { cmd: "wait"; text?: string; ms?: number }
-  | { cmd: "read"; id?: string };
+  | { cmd: "read"; id?: string; offset?: number }
+  | { cmd: "find"; text: string };
 
 /** What the page-control extension answers. Protected fields never carry a value. */
 export type AgentResult = { ok: boolean; error?: string; [key: string]: unknown };
@@ -28,6 +29,9 @@ export type BrowserNative = {
   panelShow(options: { accountId: string; url: string; rect: PanelRect }): Promise<void>;
   panelMove(options: { rect: PanelRect }): Promise<void>;
   panelHide(): Promise<void>;
+  /** Sends the panel's page to an ordinary public https address. */
+  panelNavigate(options: { url: string }): Promise<void>;
+  panelHistory(options: { action: "back" | "forward" | "reload" }): Promise<void>;
   agent(options: { command: AgentCommand }): Promise<AgentResult>;
   addListener(event: "pageChanged", listener: (page: { url: string; title: string }) => void): Promise<PluginListenerHandle>;
 };

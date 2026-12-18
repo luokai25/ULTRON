@@ -93,6 +93,67 @@ final class UltronBrowserPanel {
         if (panel != null) panel.close();
     }
 
+    /** Only ordinary public https addresses: no other schemes, no user names in the address, nothing on the phone's own network. */
+    static boolean isSafeNavigation(String url) {
+        if (url == null || url.length() > 2000 || !url.startsWith("https://") || !UltronBrowserRuntime.isWebUrl(url)) return false;
+        String rest = url.substring("https://".length());
+        int end = rest.length();
+        for (char stop : new char[] {'/', '?', '#'}) {
+            int at = rest.indexOf(stop);
+            if (at >= 0 && at < end) end = at;
+        }
+        String authority = rest.substring(0, end);
+        if (authority.contains("@")) return false;
+        String host = authority;
+        int colon = host.lastIndexOf(':');
+        if (colon >= 0) host = host.substring(0, colon);
+        return !isPrivateHost(host);
+    }
+
+    /** Names that only make sense on the phone's own network (or that are not a normal public site name at all). */
+    static boolean isPrivateHost(String rawHost) {
+        if (rawHost == null) return true;
+        String host = rawHost.toLowerCase(java.util.Locale.ROOT);
+        if (host.isEmpty() || host.startsWith("[") || host.contains(":")) return true;
+        if (!host.matches("^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$") || host.contains("..")) return true;
+        if (!host.contains(".")) return true;
+        if (host.equals("localhost") || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".lan") || host.endsWith(".home.arpa")) return true;
+        String[] labels = host.split("\\.");
+        String last = labels[labels.length - 1];
+        if (!last.matches("^[a-z]{2,}$|^xn--[a-z0-9-]+$")) return true; // numbers, hex and the like: an address, not a name
+        return false;
+    }
+
+    private static boolean isPublicRequest(String uri) {
+        if (uri == null) return false;
+        if (uri.startsWith("about:")) return true;
+        try {
+            java.net.URI parsed = new java.net.URI(uri);
+            return !isPrivateHost(parsed.getHost());
+        } catch (java.net.URISyntaxException bad) {
+            return false;
+        }
+    }
+
+    /** Sends the open page to an address the web layer chose. */
+    static void navigate(String url) {
+        UltronBrowserPanel panel = current;
+        if (panel == null || panel.session == null) throw new IllegalStateException("The browser panel is not open.");
+        if (!isSafeNavigation(url)) throw new IllegalArgumentException("That address cannot be opened.");
+        panel.agent.loading(true);
+        panel.session.loadUri(url);
+    }
+
+    static void history(String action) {
+        UltronBrowserPanel panel = current;
+        if (panel == null || panel.session == null) throw new IllegalStateException("The browser panel is not open.");
+        panel.agent.loading(true);
+        if ("back".equals(action)) panel.session.goBack();
+        else if ("forward".equals(action)) panel.session.goForward();
+        else if ("reload".equals(action)) panel.session.reload();
+        else { panel.agent.loading(false); throw new IllegalArgumentException("Unknown history action."); }
+    }
+
     static void agent(JSONObject command, UltronBrowserAgent.Reply reply) {
         UltronBrowserPanel panel = current;
         if (panel == null) { reply.done(UltronBrowserAgent.failure("panel_hidden")); return; }
@@ -173,7 +234,7 @@ final class UltronBrowserPanel {
 
         @Override
         public GeckoResult<AllowOrDeny> onLoadRequest(GeckoSession s, LoadRequest request) {
-            return GeckoResult.fromValue(UltronBrowserRuntime.isAllowedNavigation(request.uri) ? AllowOrDeny.ALLOW : AllowOrDeny.DENY);
+            return GeckoResult.fromValue(UltronBrowserRuntime.isAllowedNavigation(request.uri) && isPublicRequest(request.uri) ? AllowOrDeny.ALLOW : AllowOrDeny.DENY);
         }
 
         /** window.open and target=_blank load in this same view, so there is only ever one page in the panel. */
@@ -218,7 +279,13 @@ final class UltronBrowserPanel {
 
     private final class Progress implements GeckoSession.ProgressDelegate {
         @Override
+        public void onPageStart(GeckoSession s, String url) {
+            agent.loading(true);
+        }
+
+        @Override
         public void onPageStop(GeckoSession s, boolean success) {
+            agent.loading(false);
             tell();
         }
     }

@@ -19,6 +19,8 @@ import com.getcapacitor.annotation.CapacitorPlugin;
  *   wipe({ accountId })                deletes that account's cookies and site data
  *   panelShow({ accountId, url, rect }) shows a small browser panel inside the main screen, over the placeholder at rect (CSS px)
  *   panelMove({ rect }) / panelHide()  moves it / closes the page completely
+ *   panelNavigate({ url })             sends the panel's page to an ordinary public https address
+ *   panelHistory({ action })           "back", "forward" or "reload" in the panel's page
  *   agent({ command })                 runs one command from a fixed list on the panel's page and returns the page's answer
  *   event pageChanged { url, title }   the panel's page changed or finished loading (address without its query)
  *
@@ -146,6 +148,40 @@ public final class UltronBrowserPlugin extends Plugin {
         getActivity().runOnUiThread(() -> {
             UltronBrowserPanel.hide();
             call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void panelNavigate(PluginCall call) {
+        final String url = call.getString("url");
+        if (!UltronBrowserPanel.isSafeNavigation(url)) {
+            call.reject("That address cannot be opened.");
+            return;
+        }
+        getActivity().runOnUiThread(() -> {
+            try {
+                UltronBrowserPanel.navigate(url);
+                call.resolve();
+            } catch (RuntimeException failed) {
+                call.reject("Could not open that address.");
+            }
+        });
+    }
+
+    @PluginMethod
+    public void panelHistory(PluginCall call) {
+        final String action = call.getString("action");
+        if (!"back".equals(action) && !"forward".equals(action) && !"reload".equals(action)) {
+            call.reject("Unknown action.");
+            return;
+        }
+        getActivity().runOnUiThread(() -> {
+            try {
+                UltronBrowserPanel.history(action);
+                call.resolve();
+            } catch (RuntimeException failed) {
+                call.reject("Could not do that.");
+            }
         });
     }
 

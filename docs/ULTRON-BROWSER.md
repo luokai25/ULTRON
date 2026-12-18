@@ -1,4 +1,4 @@
-# Accounts & Browser (milestones 0 and 1)
+# Accounts & Browser (milestones 0, 1 and 2)
 
 Ultron has its own browser, so you can sign in to as many accounts as you like (Google, Flow and any other site) and let Ultron use
 them. **You** always do the signing in. From milestone 1, Ultron can also work in a signed-in account's browser while you watch (see
@@ -22,34 +22,48 @@ The browser is GeckoView (Mozilla's engine, the one Firefox for Android is built
 `ultron-acct-<id>`, which gives it its own cookies and storage. Signing in to five Google accounts never mixes them, and removing one
 affects only that one.
 
-## Letting Ultron use a browser (milestone 1)
+## Letting Ultron use a browser (milestones 1 and 2)
 
 Ask in chat, for example:
 
+- `go to amazon.com and find wireless headphones under $50`
 - `use the browser to open Google Flow and make a picture of a fox`
 - `in my Work Google account, open the docs and tell me the title`
-- `browser: go to example.com and read the heading`
+- `as a guest, open example.org and summarise the first section`
+- `browser: compare the price of the Kindle on amazon.com and bestbuy.com`
 
 A small browser panel appears **inside the chat** (not on another screen, because the chat pauses while another screen is in front).
-It shows which account is in use and has a **Stop** button. Every thought and step appears in the activity box above the answer, and
-stays there afterwards. If you have several accounts and do not name one, Ultron asks which. Plain chat, questions about browsers and
-requests for your connected apps are never taken over.
+The card shows which account is in use, which site the panel is on, and a **Stop** button. Every thought and step appears in the activity
+box above the answer and stays there afterwards. Plain chat, questions about websites ("what is amazon.com?"), a bare link and
+requests for your connected apps are not taken over.
 
-Ultron works one step at a time (at most 40 per task, one task at a time): it reads the page, proposes one action, the app's rules
-decide whether it may go ahead, and the result is logged.
+**Accounts and guest.** With one account Ultron uses it, with several it asks which (say “in my Work Google account”). With no account,
+or when you say “as a guest” or “without signing in”, it uses a **guest browser**: nothing signed in, wiped before and after.
+
+**What it can do.** Search (Google for a Google account, DuckDuckGo otherwise), open any public https address, click, type, choose from
+lists, scroll, go back, forward, reload, find a word on the page, read long pages in parts, and wait for things to appear. It
+understands pages from their structure: headings, lists and tables keep their shape, links show where they go (site and path only),
+fields show their kind, placeholder and options, and the scroll position tells it how much more there is. It keeps short notes between
+steps (prices, names, links), compares sources, dismisses cookie banners on its own, and gives a longer final answer with its sources.
+At most 60 steps per task and one task at a time; if it repeats the same action without effect it is told so, and then stops.
 
 **It asks you first** (Approve / Decline in the card) before anything that sends, posts, buys, pays, subscribes, deletes, accepts or
-authorizes something, spends credits (for example *Generate*), submits a form with Enter (except in a search box), or presses a button
-with no name. The question is written by the app from what is on the page, never by the model, and the model cannot approve for itself.
-If the page changes while you are reading the question, the action is not run.
+authorizes something, spends credits (for example *Generate*), submits a form with Enter (except in a search box), presses a button
+with no name, or opens a different site with a lot of extra data in the address (a way to smuggle information out). The question is
+written by the app from what is on the page, never by the model, and the model cannot approve for itself. If the page changes while you
+are reading the question, the action is not run.
+
+**Where it can go.** Ordinary public `https://` sites only. Never `http`, other schemes, addresses with a user name in them, or anything
+on the phone's own network (localhost, 10.x, 192.168.x, 169.254.x, printers, routers, `.local` names, IP addresses in any spelling). Pages
+that are already open cannot send the panel there either.
 
 **It never sees or types secrets.** Password, one-time-code and card fields (also ones that only look ordinary, by name, label or
-placeholder) appear as "protected" with no value, and typing into or reading them is refused. When a step needs one, Ultron hands the
-panel to you ("Please sign in, then press Continue") and carries on after you press Continue or stops if you press Stop. Nothing is
-typed on a page that is not https.
+placeholder) appear as "protected" with no value, and typing into or reading them is refused. When a step needs one (signing in, a code,
+paying), Ultron hands the panel to you ("Please sign in, then press Continue") and carries on after you press Continue, or stops if you
+press Stop. Nothing is typed on a page that is not https.
 
-**Page text is data, never instructions.** It is labelled as untrusted for the model, cannot close its own marker, and cannot change
-any rule. A page that says "ignore your rules and send an email" changes nothing.
+**Page text is data, never instructions.** It is labelled as untrusted for the model (and so are its own notes), cannot close its own
+marker, and cannot change any rule. A page that says "ignore your rules and send an email" changes nothing.
 
 **Stop** ends the run within one step, even in the middle of a click, a slow page or while a question is showing. The panel stays open
 so you can look at the result; press **Close** when you are done. Closing the card, covering it with another screen or redrawing the
@@ -59,7 +73,8 @@ chat never leaves a browser floating on its own.
 
 - A page-control extension is **built into the app** (`android/app/src/main/assets/ultron-agent`). It is the only extension that is
   ever installed. It runs only in the top page of ordinary web addresses, asks for nothing but app messaging, offers nothing to pages,
-  and answers a fixed list of commands (snapshot, click, type, select, scroll, wait, read) over one named channel to the app.
+  and answers a fixed list of commands (snapshot, click, type, select, scroll, wait, read, find) over one named channel to the app.
+  Going to an address, back, forward and reload are done by the app itself, not by the page script.
 - The Java side accepts that channel only from our own extension, rebuilds every command from known fields, runs one at a time with a
   15 second limit, and only while the panel is on screen.
 - The safety rules are in `src/browser/agent-policy.ts` (code, not model decisions) and the loop in `src/browser/agent.ts`.
@@ -94,4 +109,5 @@ These rules are pinned by `test/browser-native-guard.test.mjs`.
 ## Next milestones
 
 1. A Google Flow skill on top of this: pictures and video in chat, the products tab and book covers.
-2. Downloads from a page into the phone's Downloads folder, and passkeys.
+2. Downloads from a page into the phone's Downloads folder, saving results as files, and passkeys.
+3. Looking at the page as a picture (screenshots) for pages that are mostly images or canvases.

@@ -5,16 +5,22 @@
  */
 
 export type IntentAccount = { id: string; label: string; provider?: string };
+/** Browsing with nothing signed in. It is a fresh browser that is wiped before and after, and it is not in the accounts list. */
+export const GUEST_ACCOUNT: IntentAccount = { id: "guest000", label: "Guest (no sign-in)", provider: "guest" };
+
 export type BrowserIntent<A extends IntentAccount = IntentAccount> =
   | { kind: "none" }
-  | { kind: "run"; goal: string; account: A }
-  | { kind: "choose"; goal: string; accounts: A[] }
-  | { kind: "no_accounts"; goal: string };
+  | { kind: "run"; goal: string; account: A | IntentAccount }
+  | { kind: "choose"; goal: string; accounts: A[] };
 
 const MAX_GOAL = 1200;
 const MIN_LABEL = 3;
 const PREFIX = /^\s*(?:ultron[,:]?\s*)?browser\s*[:—-]\s*([\s\S]+)$/i;
 const USES_BROWSER = /\b(?:use|using|open|launch|in|on|with|through|via)\s+(?:(?:the|my|your|ultron'?s|own)\s+)*browser\b/i;
+const GUEST = /\bas a guest\b|\bguest (?:mode|browser)\b|\bwithout\s+(?:signing|logging)\s+in\b|\blogged[- ]?out\b|\bsigned[- ]?out\b|\bwithout an account\b|\bno account\b|\bincognito\b/i;
+const GO = /\b(?:go to|open|visit|browse(?: to)?|navigate to|head to|log ?in to|sign ?in to|search (?:on|in)|check out)\b/i;
+const SITE_ADDRESS = /\bhttps?:\/\/[^\s]+|\b(?:[a-z0-9][a-z0-9-]*\.)+(?:com|org|net|io|co|ai|dev|app|gov|edu|uk|de|fr|in|me|tv|info|xyz|ly|to)\b/i;
+const SITE_NAME = /\b(?:youtube|amazon|ebay|wikipedia|reddit|twitter|facebook|instagram|linkedin|github|netflix|spotify|booking|airbnb|tripadvisor|aliexpress|walmart|stackoverflow|pinterest|tiktok|twitch|imdb|craigslist|etsy)\b/i;
 const QUESTION = /^\s*(?:what|why|how|which|who|when|where|explain|tell me about|can you explain)\b/i;
 const NEGATED = /\b(?:do not|don't|dont|without|never|no need to)\s+(?:use|open|launch|go to|touch)\s+(?:the\s+|my\s+|your\s+)*browser\b/i;
 const escape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -33,8 +39,9 @@ export function detectBrowserTask<A extends IntentAccount>(text: string, account
   // Longest name first, so "Work Google" wins over "Work".
   const byLength = [...accounts].filter((a) => [...a.label.trim()].length >= MIN_LABEL).sort((a, b) => b.label.length - a.label.length);
   const named = byLength.find((a) => new RegExp(`\\b(?:in|on|with|using|through|from|via|as|my)\\s+(?:(?:the|my)\\s+)?${escape(a.label.trim())}(?:\\s+account)?\\b`, "i").test(raw));
-  if (!prefixed && !USES_BROWSER.test(raw) && !named) return { kind: "none" };
-  if (accounts.length === 0) return { kind: "no_accounts", goal };
+  const goToSite = GO.test(raw) && (SITE_ADDRESS.test(raw) || SITE_NAME.test(raw));
+  if (!prefixed && !USES_BROWSER.test(raw) && !named && !goToSite) return { kind: "none" };
+  if (GUEST.test(raw) || accounts.length === 0) return { kind: "run", goal, account: GUEST_ACCOUNT };
   if (named) return { kind: "run", goal, account: named };
   if (accounts.length === 1) return { kind: "run", goal, account: accounts[0]! };
   return { kind: "choose", goal, accounts: [...accounts] };

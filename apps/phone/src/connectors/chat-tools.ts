@@ -78,8 +78,7 @@ export async function gatherToolContext(text: string, history: Msg[], deps: Chat
   // "Use the browser ..." or "... in my <account>": work in that account's browser panel. Decided by plain rules, not by a model.
   if (deps.browser) {
     const intent = detectBrowserTask(text, deps.browser.accounts());
-    if (intent.kind === "no_accounts") { out.directAnswer = "I need an account to browse with. Open Accounts & Browser in the menu, add one and sign in, then ask me again."; return out; }
-    if (intent.kind === "choose") { out.directAnswer = `Which account should I use? You have: ${intent.accounts.map((a) => a.label).join(", ")}. Tell me which, for example “in my ${intent.accounts[0]!.label} account”, and what you want done.`; return out; }
+    if (intent.kind === "choose") { out.directAnswer = `Which account should I use? You have: ${intent.accounts.map((a) => a.label).join(", ")}. Tell me which, for example “in my ${intent.accounts[0]!.label} account”, and what you want done. Or say “as a guest” to browse without signing in.`; return out; }
     if (intent.kind === "run") {
       const availability = await deps.browser.available();
       if (!availability.available) { out.directAnswer = availability.reason ?? "The account browser is not available on this phone."; return out; }

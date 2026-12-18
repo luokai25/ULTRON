@@ -18,6 +18,8 @@ export type PanelUiOptions = {
   measure?: Measure;
   /** How often the card checks that it is still on screen and where it is. */
   watchMs?: number;
+  /** Called once when the card is closed (for example to wipe a guest browser). */
+  onClose?: () => void;
 };
 
 const MIN_VISIBLE = 40;
@@ -34,8 +36,9 @@ export function mountBrowserPanel(host: HTMLElement, opts: PanelUiOptions) {
   const root = el("div", "bpanel");
   const head = el("div", "bpanel-head");
   const who = el("span", "bpanel-acct", `Using: ${opts.account}`);
+  const site = el("span", "bpanel-site");
   const stop = el("button", "bpanel-stop", "Stop"); stop.setAttribute("type", "button");
-  head.append(who, stop);
+  head.append(who, site, stop);
   const view = el("div", "bpanel-view");
   const status = el("div", "bpanel-status");
   root.append(head, view, status);
@@ -76,6 +79,7 @@ export function mountBrowserPanel(host: HTMLElement, opts: PanelUiOptions) {
   async function close(): Promise<void> {
     if (closed) return;
     closed = true; shown = false; unfollow();
+    try { opts.onClose?.(); } catch { /* closing must always finish */ }
     if (watcher) { clearInterval(watcher); watcher = null; }
     ask?.remove(); ask = null; root.remove();
     await opts.native.panelHide().catch(() => undefined);
@@ -115,6 +119,12 @@ export function mountBrowserPanel(host: HTMLElement, opts: PanelUiOptions) {
       question<boolean>(`Ultron wants to: ${summary}`, [{ cls: "bpanel-yes", label: "Approve", value: true }, { cls: "bpanel-no", label: "Decline", value: false }], false, signal),
     waitForOwner: (text: string, signal: AbortSignal): Promise<"continue" | "stop"> =>
       question<"continue" | "stop">(text, [{ cls: "bpanel-continue", label: "Continue", value: "continue" }, { cls: "bpanel-no", label: "Stop", value: "stop" }], "stop", signal),
+    /** Shows which site the panel is on: the site only, never the rest of the address. */
+    setPage(url: string, _title?: string): void {
+      let host = "";
+      try { const u = new URL(url); if (u.protocol === "https:" || u.protocol === "http:") host = u.host; } catch { host = ""; }
+      site.textContent = host;
+    },
     finish(summary: string, kind: "done" | "stopped" | "failed" | "limit"): void {
       finished = true; ask?.remove(); ask = null;
       status.textContent = summary; status.dataset.kind = kind;

@@ -1,4 +1,4 @@
-import { MAX_STEPS, buildStepPrompt, decide, parseModelAction, toCommand, type ModelAction, type PageSnapshot, type SnapshotElement } from "./agent-policy";
+import { MAX_STEPS, buildStepPrompt, decide, parseModelAction, toCommand, toNav, type ModelAction, type PageSnapshot, type SearchEngine, type SnapshotElement } from "./agent-policy";
 import type { AgentCommand, AgentResult } from "./browser-native";
 
 /**
@@ -24,7 +24,11 @@ export type AgentLog = {
 export type AgentLimits = { maxSteps: number; stepMs: number; nativeMs: number; runMs: number; notReadyRetries: number; notReadyDelayMs: number };
 
 export type AgentDeps = {
-  native: { agent(options: { command: AgentCommand }): Promise<AgentResult> };
+  native: {
+    agent(options: { command: AgentCommand }): Promise<AgentResult>;
+    panelNavigate(options: { url: string }): Promise<void>;
+    panelHistory(options: { action: "back" | "forward" | "reload" }): Promise<void>;
+  };
   /** The model call. Must stop when the signal is aborted. */
   ask(prompt: { system: string; user: string }, signal: AbortSignal): Promise<string>;
   /** Shows the owner what is about to happen. Resolves true only when the OWNER says yes. Must close when the signal is aborted. */
@@ -34,17 +38,24 @@ export type AgentDeps = {
   log: AgentLog;
   account: { id: string; label: string };
   signal: AbortSignal;
+  /** Where `search` goes. Defaults to DuckDuckGo. */
+  searchEngine?: SearchEngine;
   limits?: Partial<AgentLimits>;
   sleep?: (ms: number) => Promise<void>;
 };
 
-const DEFAULTS: AgentLimits = { maxSteps: MAX_STEPS, stepMs: 60_000, nativeMs: 20_000, runMs: 20 * 60_000, notReadyRetries: 20, notReadyDelayMs: 500 };
+const DEFAULTS: AgentLimits = { maxSteps: MAX_STEPS, stepMs: 60_000, nativeMs: 20_000, runMs: 30 * 60_000, notReadyRetries: 20, notReadyDelayMs: 500 };
 const MAX_INVALID = 3;
 const MAX_REFUSED = 5;
 const MAX_FAILED = 5;
 const MAX_ASKS = 5;
+const MAX_NOTES = 20;
+const REPEAT_HINT = 3;
+const REPEAT_FAIL = 5;
 
 const clip = (s: unknown, n: number): string => String(s ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, n);
+/** Page text keeps its line breaks (headings, list items, table rows). */
+const clipText = (s: unknown, n: number): string => String(s ?? "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim().slice(0, n);
 
 class Timeout extends Error { constructor(what: string) { super(`${what} took too long`); this.name = "Timeout"; } }
 
@@ -71,7 +82,7 @@ const ERROR_TEXT: Record<string, string> = {
   panel_hidden: "The browser panel was closed.", page_not_ready: "The page is not ready yet.", page_changed: "The page changed.", timeout: "The page did not answer in time.",
   protected_field: "That is a protected field.", unknown_id: "That element is gone.", not_visible: "That element is not visible.", disabled: "That control is disabled.",
   busy: "Another command is still running.", bad_command: "The command was not valid.", no_such_option: "That option is not in the list.", not_a_text_field: "That is not a text field.",
-  not_a_select: "That is not a list.", failed: "The page could not do that.",
+  not_a_select: "That is not a list.", nav_failed: "That address could not be opened.", failed: "The page could not do that.",
 };
 const errorText = (code: unknown): string => ERROR_TEXT[String(code)] ?? "The page could not do that.";
 
@@ -79,18 +90,28 @@ const errorText = (code: unknown): string => ERROR_TEXT[String(code)] ?? "The pa
 function toSnapshot(r: AgentResult): PageSnapshot {
   const elements: SnapshotElement[] = [];
   if (Array.isArray(r.elements)) {
-    for (const raw of r.elements.slice(0, 150)) {
+    for (const raw of r.elements.slice(0, 200)) {
       if (!raw || typeof raw !== "object") continue;
       const e = raw as Record<string, unknown>;
       if (typeof e.id !== "string" || !/^e\d{1,9}$/.test(e.id)) continue;
       const state = Array.isArray(e.state) ? e.state.filter((x): x is string => typeof x === "string").slice(0, 6) : [];
       const item: SnapshotElement = { id: e.id, role: clip(e.role, 20), name: clip(e.name, 80), state };
       if (!state.includes("protected") && typeof e.value === "string" && e.value) item.value = clip(e.value, 80);
+      if (typeof e.href === "string" && e.href) item.href = clip(e.href, 90);
+      if (typeof e.inputType === "string" && e.inputType) item.inputType = clip(e.inputType, 20);
+      if (typeof e.placeholder === "string" && e.placeholder) item.placeholder = clip(e.placeholder, 60);
+      if (Array.isArray(e.options)) item.options = e.options.filter((o): o is string => typeof o === "string").slice(0, 15).map((o) => clip(o, 40));
       elements.push(item);
     }
   }
-  return { url: clip(r.url, 500), title: clip(r.title, 120), elements, text: clip(r.text, 4000), truncated: r.truncated === true };
+  const snap: PageSnapshot = { url: clip(r.url, 500), title: clip(r.title, 120), elements, text: clipText(r.text, 6000), truncated: r.truncated === true };
+  const sc = r.scroll as Record<string, unknown> | undefined;
+  if (sc && typeof sc.y === "number" && typeof sc.height === "number" && typeof sc.view === "number") snap.scroll = { y: sc.y, height: sc.height, view: sc.view };
+  return snap;
 }
+
+/** An address as shown to the owner: site and path, no query. */
+function where(url: string): string { try { const u = new URL(url); return clip(u.host + (u.pathname === "/" ? "" : u.pathname), 80); } catch { return clip(url, 80); } }
 
 function describe(a: ModelAction, snap: PageSnapshot): { title: string; past: string } {
   const named = (id: string): string => { const e = snap.elements.find((x) => x.id === id); return e?.name ? `“${clip(e.name, 60)}”` : "an unnamed control"; };
@@ -100,7 +121,13 @@ function describe(a: ModelAction, snap: PageSnapshot): { title: string; past: st
     case "select": return { title: `Choose “${clip(a.value, 40)}” in ${named(a.id)}`, past: `chose “${clip(a.value, 40)}” in ${a.id} (${named(a.id)})` };
     case "scroll": { const t = "to" in a ? `to the ${a.to}` : a.by >= 0 ? "down" : "up"; return { title: `Scroll ${t}`, past: `scrolled ${t}` }; }
     case "wait": return { title: a.text ? `Wait for “${clip(a.text, 40)}”` : "Wait for the page", past: a.text ? `waited for “${clip(a.text, 40)}”` : "waited" };
-    case "read": return { title: a.id ? `Read ${named(a.id)}` : "Read the page", past: a.id ? `read ${a.id}` : "read the page" };
+    case "read": return { title: a.id ? `Read ${named(a.id)}` : a.offset ? "Read more of the page" : "Read the page", past: a.id ? `read ${a.id}` : a.offset ? `read the page from character ${a.offset}` : "read the page" };
+    case "find": return { title: `Find “${clip(a.text, 40)}” on the page`, past: `looked for “${clip(a.text, 40)}” on the page` };
+    case "goto": { const w = where(a.url); return { title: `Open ${w}`, past: `opened ${w}` }; }
+    case "search": return { title: `Search for “${clip(a.query, 60)}”`, past: `searched for “${clip(a.query, 60)}”` };
+    case "back": return { title: "Go back", past: "went back" };
+    case "forward": return { title: "Go forward", past: "went forward" };
+    case "reload": return { title: "Reload the page", past: "reloaded the page" };
     case "done": return { title: "Finish", past: "finished" };
     case "ask_owner": return { title: "Ask you", past: "asked the owner" };
   }
@@ -112,7 +139,9 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const started = Date.now();
   const history: string[] = [];
-  let steps = 0; let invalid = 0; let refused = 0; let failed = 0; let asks = 0; let readResult = "";
+  const notes: string[] = [];
+  const engine: SearchEngine = deps.searchEngine ?? "duckduckgo";
+  let steps = 0; let invalid = 0; let refused = 0; let failed = 0; let asks = 0; let readResult = ""; let lastKey = ""; let repeat = 0;
 
   const end = (status: RunStatus, summary: string): RunResult => {
     if (status === "stopped") log.finishAll(summary); else log.finishAll(status === "done" ? "Finished." : summary);
@@ -149,7 +178,7 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
     steps = n;
 
     const thought = log.start("thought", "Thinking about the next step", { account: account.label });
-    const prompt = buildStepPrompt({ goal, accountLabel: account.label, snapshot: snap, history, stepNo: n, maxSteps: L.maxSteps, ...(readResult ? { readResult } : {}) });
+    const prompt = buildStepPrompt({ goal, accountLabel: account.label, snapshot: snap, history, stepNo: n, maxSteps: L.maxSteps, notes, ...(readResult ? { readResult } : {}) });
     readResult = "";
     let text: string;
     try {
@@ -173,7 +202,9 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
     }
     invalid = 0;
     const action = parsed.action; const info = describe(action, snap);
-    log.finish(thought, { title: parsed.why || info.title, ...(parsed.why ? { detail: parsed.why } : {}) });
+    if (parsed.note) { notes.push(parsed.note); if (notes.length > MAX_NOTES) notes.shift(); }
+    const detail = [parsed.why, parsed.note ? `Note: ${parsed.note}` : ""].filter(Boolean).join("\n");
+    log.finish(thought, { title: parsed.why || info.title, ...(detail ? { detail } : {}) });
 
     if (action.action === "done") return end("done", action.summary || "Done.");
 
@@ -188,6 +219,9 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
       continue;
     }
 
+    const key = JSON.stringify(action) + "|" + snap.url + "|" + (snap.scroll?.y ?? "") + "|" + snap.text.length + "|" + snap.elements.length;
+    repeat = key === lastKey ? repeat + 1 : 1; lastKey = key;
+
     const decision = decide(action, snap);
     if (decision.kind === "refuse") {
       const row = log.start("tool", info.title, { account: account.label });
@@ -197,6 +231,7 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
       continue;
     }
 
+    if (repeat >= REPEAT_FAIL) return end("failed", "I was going in circles, repeating the same action, so I stopped.");
     const row = log.start("tool", info.title, { account: account.label, ...(action.action === "type" ? { detail: `Typed: ${clip(action.text, 200)}` } : {}) });
     if (decision.kind === "approve") {
       log.setStatus(row, "waiting"); log.setTitle(row, `Waiting for your approval: ${decision.summary}`);
@@ -220,11 +255,15 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
       log.setStatus(row, "running"); log.setTitle(row, info.title);
     }
 
-    const command = toCommand(action);
-    if (!command) return end("failed", "The model asked for something the browser cannot do.");
+    const nav = toNav(action, engine);
+    const command = nav ? null : toCommand(action);
+    if (!nav && !command) return end("failed", "The model asked for something the browser cannot do.");
     let result: AgentResult;
     try {
-      const raced = await raceStop(limit(deps.native.agent({ command }), L.nativeMs, "The page"), signal);
+      const work: Promise<AgentResult> = nav
+        ? (nav.kind === "goto" ? deps.native.panelNavigate({ url: nav.url }) : deps.native.panelHistory({ action: nav.action })).then((): AgentResult => ({ ok: true }), (): AgentResult => ({ ok: false, error: "nav_failed" }))
+        : deps.native.agent({ command: command! });
+      const raced = await raceStop(limit(work, L.nativeMs, "The page"), signal);
       if (raced.stopped) return stopped();
       result = raced.value;
     } catch { result = { ok: false, error: "timeout" }; }
@@ -234,7 +273,15 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
       failed = 0; refused = 0;
       log.finish(row, { detail: action.action === "wait" && result.found === false ? "The text did not appear." : "Done." });
       history.push(`step ${n}: ${info.past} → ok${action.action === "wait" && result.found === false ? " (the text did not appear)" : ""}`);
-      if (action.action === "read" && typeof result.text === "string") readResult = result.text;
+      if (action.action === "read" && typeof result.text === "string") {
+        readResult = result.text + (typeof result.next === "number" ? `\n[More of this page is available: read with offset ${result.next} (of ${String(result.total ?? "?")} characters)]` : "");
+      }
+      if (action.action === "find") {
+        const count = typeof result.count === "number" ? result.count : 0;
+        const matches = Array.isArray(result.matches) ? result.matches.filter((m): m is string => typeof m === "string").slice(0, 8) : [];
+        readResult = count ? `${count} match${count === 1 ? "" : "es"} for “${action.text}”:\n${matches.map((m) => `- …${m}…`).join("\n")}` : `No matches for “${action.text}” on this page.`;
+      }
+      if (repeat >= REPEAT_HINT) history.push(`(you have repeated this exact action ${repeat} times and nothing changed; it is not working, try something different)`);
     } else {
       if (result.error === "panel_hidden") { log.finish(row, { status: "error", detail: errorText(result.error) }); return end("failed", "The browser panel was closed, so I stopped."); }
       log.finish(row, { status: "error", detail: errorText(result.error) });
