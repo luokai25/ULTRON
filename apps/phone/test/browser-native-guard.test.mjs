@@ -14,7 +14,8 @@ const activity = read(`${JAVA}UltronBrowserActivity.java`);
 const plugin = read(`${JAVA}UltronBrowserPlugin.java`);
 const agent = read(`${JAVA}UltronBrowserAgent.java`);
 const panel = read(`${JAVA}UltronBrowserPanel.java`);
-const all = { runtime, activity, plugin, agent, panel };
+const capture = read(`${JAVA}UltronBrowserCapture.java`);
+const all = { runtime, activity, plugin, agent, panel, capture };
 const screenFiles = { runtime, activity, plugin }; // the full-screen browser and its plumbing: still no extension code at all
 const code = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, ""); // rules apply to code, not to comments explaining them
 
@@ -112,7 +113,7 @@ test("the web layer and the native plugin agree on the plugin name and the metho
   }
 });
 
-const COMMANDS = ["click", "find", "read", "scroll", "select", "snapshot", "type", "wait"];
+const COMMANDS = ["box", "click", "find", "read", "scroll", "select", "snapshot", "type", "wait"];
 
 test("only the extension built into the app is installed, from the app's own files, and nothing else", () => {
   const a = code(agent);
@@ -164,7 +165,7 @@ test("the panel is part of the main screen, tied to one valid account, and close
   assert.match(p, /static void hide\(/);
 });
 
-test("the panel keeps every rule of the full-screen browser: web pages only, every permission denied, pop-ups in the same view, no downloads", () => {
+test("the panel keeps every rule of the full-screen browser: web pages only, every permission denied, pop-ups in the same view, no downloads to the phone", () => {
   const p = code(panel);
   assert.match(p, /isAllowedNavigation\(request\.uri\)/); assert.match(p, /AllowOrDeny\.DENY/);
   assert.match(p, /class DenyEverything implements GeckoSession\.PermissionDelegate/);
@@ -172,7 +173,7 @@ test("the panel keeps every rule of the full-screen browser: web pages only, eve
   assert.doesNotMatch(p, /VALUE_ALLOW|VALUE_PROMPT|\.grant\(/);
   assert.match(p, /setPermissionDelegate\(new DenyEverything\(\)\)/);
   assert.match(p, /public GeckoResult<GeckoSession> onNewSession/); assert.match(p, /return GeckoResult\.fromValue\(null\);/);
-  assert.doesNotMatch(p, /onExternalResponse|DownloadManager|WebResponse/);
+  assert.doesNotMatch(p, /DownloadManager|FileProvider|startActivity|openFile/, "nothing is handed to the phone's downloads or other apps; only pictures are kept inside the app");
 });
 
 test("page contents are never written to the log, and only the address (no query) and title leave the panel", () => {
@@ -185,7 +186,7 @@ test("page contents are never written to the log, and only the address (no query
 
 test("the web layer and the plugin agree on the panel and agent methods; only the app's own screen can call them", () => {
   const ts = read("src/browser/browser-native.ts");
-  for (const method of ["panelShow", "panelMove", "panelHide", "panelNavigate", "panelHistory", "agent"]) {
+  for (const method of ["panelShow", "panelMove", "panelHide", "panelNavigate", "panelHistory", "panelScreenshot", "captureRead", "captureDelete", "agent"]) {
     assert.match(ts, new RegExp(`${method}\\(`), `${method} is declared for the web layer`);
     assert.match(plugin, new RegExp(`@PluginMethod\\s+public void ${method}\\(PluginCall call\\)`), `${method} exists in the plugin`);
   }
@@ -216,4 +217,43 @@ test("while a page is loading the agent answers page_not_ready instead of readin
   assert.match(a, /LOADING_GRACE_MS\s*=\s*\d+/); assert.match(a, /void loading\(boolean/);
   assert.match(p, /agent\.loading\(true\)/); assert.match(p, /agent\.loading\(false\)/);
   assert.match(p, /onPageStart\(/); assert.match(p, /onPageStop\(/);
+});
+
+test("only real pictures are ever kept: the file's own first bytes decide, never the name or type the page claims", () => {
+  const c = code(capture);
+  for (const sig of ["0x89", "0x50", "0x4E", "0x47", "0xFF", "0xD8", "'R'", "'W'", "'E'", "'B'", "'P'", "'G'", "'I'", "'F'"]) assert.ok(c.includes(sig), sig);
+  assert.match(c, /static String sniff\(/);
+  assert.match(c, /MAX_BYTES\s*=\s*25L\s*\*\s*1024\s*\*\s*1024/); assert.match(c, /MAX_FILES\s*=\s*12/); assert.match(c, /MAX_TOTAL_BYTES\s*=/);
+  assert.match(c, /if \(mime == null\) return null;/, "anything that is not a picture is refused");
+});
+
+test("saved pictures stay private to the app, under a random name, and can only be read back by that exact name", () => {
+  const c = code(capture);
+  assert.match(c, /getFilesDir\(\)/); assert.doesNotMatch(c, /getExternal|Environment\./, "never in shared storage");
+  assert.match(c, /SecureRandom/); assert.match(c, /\[a-f0-9\]\{16\}/);
+  assert.match(c, /static boolean isValidId\(/);
+  assert.match(c, /if \(!isValidId\(id\)\) return null;/); assert.match(c, /void delete\(String id\)/); assert.match(c, /void clear\(\)/);
+  const pl = code(plugin);
+  assert.match(pl, /UltronBrowserCapture\.isValidId\(id\)/);
+  assert.match(pl, /public void load\(\)/, "old pictures are cleared when the app starts");
+});
+
+test("the panel keeps a picture only when it is open and the page offered a download, never the other way round", () => {
+  const p = code(panel);
+  assert.match(p, /onExternalResponse\(GeckoSession s, WebResponse response\)/);
+  assert.match(p, /if \(current != UltronBrowserPanel\.this \|\| session == null\) return;/);
+  assert.match(p, /startsWith\("https:\/\/"\)/); assert.match(p, /startsWith\("blob:https:\/\/"\)/);
+  assert.match(p, /new Thread\(/, "the file is read off the main thread");
+  assert.match(p, /UltronBrowserCapture\.MAX_BYTES/);
+  assert.match(code(plugin), /cap\.put\("id"/); assert.match(code(plugin), /notifyListeners\("fileCaptured"/);
+  const keys = [...code(plugin).matchAll(/cap\.put\("(\w+)"/g)].map((m) => m[1]);
+  for (const k of ["id", "mime", "size", "kind"]) assert.ok(keys.includes(k), k);
+  assert.ok(!keys.includes("name"), "a page-chosen file name never reaches the web layer");
+});
+
+test("a screenshot of the panel is cropped to what the page script measured, and kept only if it is a sensible size", () => {
+  const p = code(panel);
+  assert.match(p, /capturePixels\(\)/); assert.match(p, /Bitmap\.createBitmap\(/); assert.match(p, /Bitmap\.CompressFormat\.PNG/);
+  assert.match(p, /viewW/); assert.match(p, /Math\.max\(0,/); assert.match(p, /Math\.min\(/);
+  assert.match(p, /panel_hidden/); assert.match(p, /too_small/);
 });

@@ -1,10 +1,16 @@
 package app.ultron.mobile;
 
 import android.app.Activity;
+import android.graphics.Bitmap;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.List;
 import org.json.JSONObject;
 import org.mozilla.geckoview.AllowOrDeny;
@@ -13,6 +19,7 @@ import org.mozilla.geckoview.GeckoRuntime;
 import org.mozilla.geckoview.GeckoSession;
 import org.mozilla.geckoview.GeckoSessionSettings;
 import org.mozilla.geckoview.GeckoView;
+import org.mozilla.geckoview.WebResponse;
 
 /**
  * A small browser panel drawn INSIDE the main window, over a placeholder the web layer positions. It is not another screen: the
@@ -29,6 +36,15 @@ final class UltronBrowserPanel {
         void onPage(String url, String title);
     }
 
+    /** A picture was kept (a download the page offered, or a screenshot). */
+    interface CaptureListener {
+        void onCapture(UltronBrowserCapture.Meta meta);
+    }
+
+    interface ShotReply {
+        void done(UltronBrowserCapture.Meta meta, String error);
+    }
+
     /** Where the web layer's placeholder is, in the web layer's own pixels (CSS px). */
     static final class Box {
         final double x, y, width, height;
@@ -41,7 +57,7 @@ final class UltronBrowserPanel {
             return ok(x) && ok(y) && ok(width) && ok(height) && width >= 1 && height >= 1;
         }
 
-        private static boolean ok(double v) {
+        static boolean ok(double v) {
             return !Double.isNaN(v) && !Double.isInfinite(v) && v >= 0 && v <= 10000;
         }
     }
@@ -54,21 +70,26 @@ final class UltronBrowserPanel {
     private final String accountId;
     private final UltronBrowserAgent agent = new UltronBrowserAgent();
     private final PageListener listener;
+    private final CaptureListener captureListener;
+    private final UltronBrowserCapture store;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private GeckoView geckoView;
     private GeckoSession session;
     private String currentUrl = "";
     private String currentTitle = "";
 
-    private UltronBrowserPanel(Activity activity, View anchor, String accountId, PageListener listener) {
+    private UltronBrowserPanel(Activity activity, View anchor, String accountId, PageListener listener, CaptureListener captureListener) {
         this.activity = activity;
         this.anchor = anchor;
         this.content = activity.findViewById(android.R.id.content);
         this.accountId = accountId;
         this.listener = listener;
+        this.captureListener = captureListener;
+        this.store = UltronBrowserCapture.shared(activity);
     }
 
     /** Opens the panel for an account, or just moves it if that account's panel is already open. */
-    static void show(Activity activity, View anchor, String accountId, String url, Box box, PageListener listener) {
+    static void show(Activity activity, View anchor, String accountId, String url, Box box, PageListener listener, CaptureListener captureListener) {
         final String contextId = UltronBrowserRuntime.contextIdFor(accountId);
         if (!UltronBrowserRuntime.isWebUrl(url)) throw new IllegalArgumentException("Only web addresses can be opened.");
         if (!box.valid()) throw new IllegalArgumentException("Bad panel position.");
@@ -77,7 +98,7 @@ final class UltronBrowserPanel {
             return;
         }
         hide();
-        UltronBrowserPanel panel = new UltronBrowserPanel(activity, anchor, accountId, listener);
+        UltronBrowserPanel panel = new UltronBrowserPanel(activity, anchor, accountId, listener, captureListener);
         current = panel;
         panel.open(contextId, url, box);
     }
@@ -158,6 +179,40 @@ final class UltronBrowserPanel {
         UltronBrowserPanel panel = current;
         if (panel == null) { reply.done(UltronBrowserAgent.failure("panel_hidden")); return; }
         panel.agent.run(command, reply);
+    }
+
+    /**
+     * Takes a picture of the part of the panel the page script measured (the big picture on screen). The page script gives its
+     * position in the page's own pixels and the size of the page's view; the screenshot is scaled to match.
+     */
+    static void screenshot(double x, double y, double w, double h, double viewW, double viewH, ShotReply reply) {
+        final UltronBrowserPanel panel = current;
+        if (panel == null || panel.geckoView == null || panel.session == null) { reply.done(null, "panel_hidden"); return; }
+        if (!Box.ok(x) || !Box.ok(y) || !Box.ok(w) || !Box.ok(h) || !Box.ok(viewW) || !Box.ok(viewH) || viewW < 100 || viewH < 100) { reply.done(null, "bad_crop"); return; }
+        panel.geckoView.capturePixels().accept(
+            bitmap -> {
+                if (bitmap == null || current != panel) { reply.done(null, "capture_failed"); return; }
+                final double k = bitmap.getWidth() / viewW;
+                final int left = Math.max(0, (int) Math.round(x * k));
+                final int top = Math.max(0, (int) Math.round(y * k));
+                final int right = Math.min(bitmap.getWidth(), (int) Math.round((x + w) * k));
+                final int bottom = Math.min(bitmap.getHeight(), (int) Math.round((y + h) * k));
+                if (right - left < 80 || bottom - top < 80) { reply.done(null, "too_small"); return; }
+                new Thread(() -> {
+                    UltronBrowserCapture.Meta meta = null;
+                    try {
+                        Bitmap crop = Bitmap.createBitmap(bitmap, left, top, right - left, bottom - top);
+                        ByteArrayOutputStream encoded = new ByteArrayOutputStream();
+                        crop.compress(Bitmap.CompressFormat.PNG, 100, encoded);
+                        meta = panel.store.save(encoded.toByteArray(), "screenshot");
+                    } catch (RuntimeException failed) {
+                        meta = null;
+                    }
+                    final UltronBrowserCapture.Meta kept = meta;
+                    panel.mainHandler.post(() -> reply.done(kept, kept == null ? "capture_failed" : null));
+                }, "ultron-screenshot").start();
+            },
+            failure -> reply.done(null, "capture_failed"));
     }
 
     private void open(String contextId, String url, Box box) {
@@ -250,6 +305,36 @@ final class UltronBrowserPanel {
         public void onTitleChange(GeckoSession s, String title) {
             currentTitle = title == null ? "" : title;
             tell();
+        }
+
+        /**
+         * A download the page offered (for example Flow's Download button). Only pictures are kept, only while the panel is open, and
+         * the file is judged by its own bytes. Anything else is ignored: there are no other downloads.
+         */
+        @Override
+        public void onExternalResponse(GeckoSession s, WebResponse response) {
+            if (current != UltronBrowserPanel.this || session == null) return;
+            final String uri = response.uri == null ? "" : response.uri;
+            if (!(uri.startsWith("https://") || uri.startsWith("blob:https://") || uri.startsWith("data:image/"))) return;
+            final InputStream body = response.body;
+            if (body == null) return;
+            new Thread(() -> {
+                byte[] data = null;
+                try {
+                    data = UltronBrowserCapture.readLimited(body, UltronBrowserCapture.MAX_BYTES);
+                } catch (IOException failed) {
+                    data = null;
+                } finally {
+                    try { body.close(); } catch (IOException ignored) { /* nothing to close */ }
+                }
+                if (data == null) return;
+                final UltronBrowserCapture.Meta meta = store.save(data, "download");
+                if (meta == null) return;
+                mainHandler.post(() -> {
+                    if (current == UltronBrowserPanel.this && captureListener != null) captureListener.onCapture(meta);
+                    else store.delete(meta.id);
+                });
+            }, "ultron-capture").start();
         }
 
         @Override

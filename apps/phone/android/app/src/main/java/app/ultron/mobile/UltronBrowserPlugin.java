@@ -3,6 +3,7 @@ package app.ultron.mobile;
 import android.content.Intent;
 import android.os.Build;
 import androidx.activity.result.ActivityResult;
+import android.util.Base64;
 import org.json.JSONException;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -21,6 +22,9 @@ import com.getcapacitor.annotation.CapacitorPlugin;
  *   panelMove({ rect }) / panelHide()  moves it / closes the page completely
  *   panelNavigate({ url })             sends the panel's page to an ordinary public https address
  *   panelHistory({ action })           "back", "forward" or "reload" in the panel's page
+ *   panelScreenshot({ crop })          takes a picture of the part of the panel the page script measured; resolves { id, mime, size, kind }
+ *   captureRead({ id }) / captureDelete({ id })  hands a kept picture to the chat (base64) / forgets it
+ *   event fileCaptured { id, mime, size, kind }  the page offered a download and it was a picture (kept in the app's private storage)
  *   agent({ command })                 runs one command from a fixed list on the panel's page and returns the page's answer
  *   event pageChanged { url, title }   the panel's page changed or finished loading (address without its query)
  *
@@ -122,7 +126,7 @@ public final class UltronBrowserPlugin extends Plugin {
                     ev.put("url", pageUrl);
                     ev.put("title", pageTitle);
                     notifyListeners("pageChanged", ev);
-                });
+                }, meta -> notifyListeners("fileCaptured", captureInfo(meta)));
                 call.resolve();
             } catch (RuntimeException failed) {
                 call.reject("Could not open the browser panel.", failed);
@@ -183,6 +187,71 @@ public final class UltronBrowserPlugin extends Plugin {
                 call.reject("Could not do that.");
             }
         });
+    }
+
+    @Override
+    public void load() {
+        UltronBrowserCapture.shared(getContext()).clear();
+    }
+
+    @PluginMethod
+    public void panelScreenshot(PluginCall call) {
+        final JSObject crop = call.getObject("crop");
+        if (crop == null) {
+            call.reject("A crop is needed.");
+            return;
+        }
+        final double x = crop.optDouble("x", Double.NaN);
+        final double y = crop.optDouble("y", Double.NaN);
+        final double width = crop.optDouble("width", Double.NaN);
+        final double height = crop.optDouble("height", Double.NaN);
+        final double viewW = crop.optDouble("viewW", Double.NaN);
+        final double viewH = crop.optDouble("viewH", Double.NaN);
+        getActivity().runOnUiThread(() -> UltronBrowserPanel.screenshot(x, y, width, height, viewW, viewH, (meta, error) -> {
+            if (meta == null) call.reject(error == null ? "capture_failed" : error);
+            else call.resolve(captureInfo(meta));
+        }));
+    }
+
+    @PluginMethod
+    public void captureRead(PluginCall call) {
+        final String id = call.getString("id");
+        if (!UltronBrowserCapture.isValidId(id)) {
+            call.reject("That picture is not valid.");
+            return;
+        }
+        new Thread(() -> {
+            byte[] data = UltronBrowserCapture.shared(getContext()).read(id);
+            if (data == null) {
+                call.reject("That picture is no longer available.");
+                return;
+            }
+            JSObject res = new JSObject();
+            res.put("base64", Base64.encodeToString(data, Base64.NO_WRAP));
+            res.put("mime", UltronBrowserCapture.sniff(data));
+            call.resolve(res);
+        }, "ultron-capture-read").start();
+    }
+
+    @PluginMethod
+    public void captureDelete(PluginCall call) {
+        final String id = call.getString("id");
+        if (!UltronBrowserCapture.isValidId(id)) {
+            call.reject("That picture is not valid.");
+            return;
+        }
+        UltronBrowserCapture.shared(getContext()).delete(id);
+        call.resolve();
+    }
+
+    /** What the web layer is told about a kept picture. A name chosen by a page is never passed on. */
+    private static JSObject captureInfo(UltronBrowserCapture.Meta meta) {
+        JSObject cap = new JSObject();
+        cap.put("id", meta.id);
+        cap.put("mime", meta.mime);
+        cap.put("size", meta.size);
+        cap.put("kind", meta.kind);
+        return cap;
     }
 
     @PluginMethod

@@ -1,7 +1,7 @@
 /*
  * Ultron page agent (content script, built into the app).
  *
- * Answers a FIXED list of commands from the app: snapshot, click, type, select, scroll, wait, read, find. Nothing here is reachable
+ * Answers a FIXED list of commands from the app: snapshot, click, type, select, scroll, wait, read, find, box. Nothing here is reachable
  * from the page: it is an isolated content script, it registers no page-visible functions, and it only answers the app over the
  * native channel it opened itself. It never reads cookies, storage or the network, and it never reports the value of a password,
  * code or card field. Whether an action is allowed is decided by the app (the safety policy), not here, except that protected
@@ -10,7 +10,7 @@
 (function (root) {
   "use strict";
 
-  var LIMITS = { maxElements: 200, maxName: 80, maxText: 6000, maxRead: 6000, maxPage: 80000, maxType: 2000, maxWaitMs: 10000, maxFind: 200, maxOptions: 15 };
+  var LIMITS = { maxElements: 200, maxName: 80, maxText: 6000, maxRead: 6000, maxPage: 80000, maxType: 2000, maxWaitMs: 10000, maxFind: 200, maxOptions: 15, maxImages: 12, minImage: 100, minCapture: 80 };
   var BLOCK = { P: 1, DIV: 1, SECTION: 1, ARTICLE: 1, MAIN: 1, HEADER: 1, FOOTER: 1, NAV: 1, ASIDE: 1, UL: 1, OL: 1, LI: 1, TABLE: 1, TR: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1, BLOCKQUOTE: 1, PRE: 1, FORM: 1, FIELDSET: 1, DL: 1, DT: 1, DD: 1, BR: 1, HR: 1, FIGURE: 1, FIGCAPTION: 1, DETAILS: 1, SUMMARY: 1, CAPTION: 1, THEAD: 1, TBODY: 1, TFOOT: 1 };
   var PROTECTED_WORDS = /pass(word|code|phrase)|one[\s_-]?time|\botp\b|2fa|two[\s_-]?factor|verification[\s_-]?code|security[\s_-]?code|card[\s_-]?(number|no)|cvv|cvc|cvn|credit[\s_-]?card|\bpin\b|\bssn\b|social[\s_-]?security/i;
   var INTERACTIVE = 'a[href],button,input,select,textarea,[contenteditable="true"],[contenteditable=""],[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="option"],[role="textbox"],[role="combobox"]';
@@ -95,6 +95,8 @@
       if (!n) n = attr(el, "name") || attr(el, "id");
       return clip(n, LIMITS.maxName);
     }
+
+    function rectOf(el) { return typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null; }
 
     function isDisabled(el) { return !!(el.hasAttribute && (el.hasAttribute("disabled") || attr(el, "aria-disabled") === "true")); }
 
@@ -186,6 +188,14 @@
           }
         }
         elements.push(item);
+      }
+      // Pictures big enough to matter, so a picture can be named by id (to save it).
+      var pics = doc.querySelectorAll("img,canvas"), added = 0;
+      for (var pi = 0; pi < pics.length && added < LIMITS.maxImages && elements.length < LIMITS.maxElements + LIMITS.maxImages; pi++) {
+        var pic = pics[pi], pr = rectOf(pic);
+        if (!pr || pr.width < LIMITS.minImage || pr.height < LIMITS.minImage || !isVisible(pic)) continue;
+        elements.push({ id: idFor(pic), role: "image", name: clip(attr(pic, "alt") || attr(pic, "aria-label") || attr(pic, "title"), LIMITS.maxName), state: [], size: Math.round(pr.width) + "x" + Math.round(pr.height) });
+        added++;
       }
       var pt = pageText(LIMITS.maxText);
       var title = ""; try { title = clip(doc.title, 120); } catch (e) { title = ""; }
@@ -329,7 +339,36 @@
       return { ok: true, source: "page", count: count, matches: matches };
     }
 
-    var COMMANDS = { snapshot: snapshot, click: cmdClick, type: cmdType, select: cmdSelect, scroll: cmdScroll, wait: cmdWait, read: cmdRead, find: cmdFind };
+    /** Where a picture is on screen (the part in view), so the app can take a picture of exactly that. */
+    function cmdBox(msg) {
+      var el;
+      if (msg.id !== undefined) {
+        var t = target(msg); if (t.err) return fail(t.err);
+        el = t.el;
+        var tg = tag(el);
+        if (tg !== "IMG" && tg !== "CANVAS" && tg !== "VIDEO") return fail("not_an_image");
+        if (!isVisible(el)) return fail("not_visible");
+      } else {
+        var all = doc.querySelectorAll("img,canvas,video"), best = null, bestArea = 0;
+        for (var i = 0; i < all.length; i++) {
+          var c = all[i], r = rectOf(c);
+          if (!r || r.width < LIMITS.minImage || r.height < LIMITS.minImage || !isVisible(c)) continue;
+          if (r.width * r.height > bestArea) { best = c; bestArea = r.width * r.height; }
+        }
+        if (!best) return fail("no_image");
+        el = best;
+      }
+      if (typeof el.scrollIntoView === "function") { try { el.scrollIntoView({ block: "center" }); } catch (e) { /* ignore */ } }
+      var rect = rectOf(el);
+      var docEl = doc.documentElement;
+      var viewW = Math.round(win.innerWidth || (docEl && docEl.clientWidth) || 0), viewH = Math.round(win.innerHeight || (docEl && docEl.clientHeight) || 0);
+      if (!rect || !viewW || !viewH) return fail("not_visible");
+      var left = Math.max(0, rect.left), top = Math.max(0, rect.top), right = Math.min(viewW, rect.left + rect.width), bottom = Math.min(viewH, rect.top + rect.height);
+      if (right - left < LIMITS.minCapture || bottom - top < LIMITS.minCapture) return fail(msg.id !== undefined ? "too_small" : "no_image");
+      return { ok: true, source: "page", x: Math.round(left), y: Math.round(top), width: Math.round(right - left), height: Math.round(bottom - top), viewW: viewW, viewH: viewH };
+    }
+
+    var COMMANDS = { snapshot: snapshot, click: cmdClick, type: cmdType, select: cmdSelect, scroll: cmdScroll, wait: cmdWait, read: cmdRead, find: cmdFind, box: cmdBox };
 
     function handle(msg) {
       try {

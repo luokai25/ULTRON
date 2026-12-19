@@ -286,3 +286,49 @@ test("long pages are read in parts, each part telling where the next one starts"
   assert.equal((await p.agent.handle({ cmd: "read", offset: -5 })).ok, false);
   assert.equal((await p.agent.handle({ cmd: "read", offset: "x" })).ok, false);
 });
+
+/* ---------- pictures: where they are on screen ---------- */
+
+const rectOf = (left, top, width, height) => () => ({ left, top, width, height, right: left + width, bottom: top + height, x: left, y: top });
+
+test("pictures large enough to matter appear in the snapshot, so the model can name one", async () => {
+  const p = page(`<img id="a" alt="Tiny icon"><img id="b" alt="A red fox in snow"><img id="c" alt="Hidden big" hidden><canvas id="d"></canvas>`);
+  p.document.getElementById("a").getBoundingClientRect = rectOf(0, 0, 24, 24);
+  p.document.getElementById("b").getBoundingClientRect = rectOf(20, 50, 300, 200);
+  p.document.getElementById("c").getBoundingClientRect = rectOf(0, 0, 900, 900);
+  p.document.getElementById("d").getBoundingClientRect = rectOf(0, 300, 320, 320);
+  const s = await p.snap();
+  const imgs = s.elements.filter((e) => e.role === "image");
+  assert.deepEqual(imgs.map((e) => e.name), ["A red fox in snow", ""]);
+  assert.equal(imgs[0].size, "300x200");
+});
+
+test("box says where a picture is on screen: the one asked for, or else the biggest one in view", async () => {
+  const p = page(`<img id="a" alt="small"><img id="b" alt="big"><img id="c" alt="hidden" hidden>`);
+  p.window.innerWidth = 400; p.window.innerHeight = 800;
+  p.document.getElementById("a").getBoundingClientRect = rectOf(10, 10, 120, 120);
+  p.document.getElementById("b").getBoundingClientRect = rectOf(20, 50, 300, 200);
+  p.document.getElementById("c").getBoundingClientRect = rectOf(0, 0, 1000, 1000);
+  const s = await p.snap(); const a = p.find(s, (e) => e.name === "small").id;
+  assert.deepEqual(await p.agent.handle({ cmd: "box" }), { ok: true, source: "page", x: 20, y: 50, width: 300, height: 200, viewW: 400, viewH: 800 });
+  assert.deepEqual(await p.agent.handle({ cmd: "box", id: a }), { ok: true, source: "page", x: 10, y: 10, width: 120, height: 120, viewW: 400, viewH: 800 });
+});
+
+test("box only reports the part that is on screen, and refuses what it cannot capture", async () => {
+  const p = page(`<img id="a" alt="cut off"><img id="t" alt="tiny"><button id="x">Go</button><p>text</p>`);
+  p.window.innerWidth = 400; p.window.innerHeight = 800;
+  p.document.getElementById("a").getBoundingClientRect = rectOf(-50, -20, 300, 200);
+  p.document.getElementById("t").getBoundingClientRect = rectOf(0, 0, 150, 150);
+  p.document.getElementById("x").getBoundingClientRect = rectOf(0, 0, 200, 50);
+  const s = await p.snap();
+  const cut = await p.agent.handle({ cmd: "box", id: p.find(s, (e) => e.name === "cut off").id });
+  assert.deepEqual([cut.x, cut.y, cut.width, cut.height], [0, 0, 250, 180]);
+  const btn = await p.agent.handle({ cmd: "box", id: p.find(s, (e) => e.name === "Go").id });
+  assert.equal(btn.ok, false); assert.equal(btn.error, "not_an_image");
+  assert.equal((await p.agent.handle({ cmd: "box", id: "e999" })).error, "unknown_id");
+  const empty = page("<p>nothing</p>"); empty.window.innerWidth = 400; empty.window.innerHeight = 800;
+  assert.equal((await empty.agent.handle({ cmd: "box" })).error, "no_image");
+  const small = page(`<img alt="s">`); small.window.innerWidth = 400; small.window.innerHeight = 800;
+  small.document.querySelector("img").getBoundingClientRect = rectOf(0, 0, 40, 40);
+  assert.equal((await small.agent.handle({ cmd: "box" })).error, "no_image");
+});

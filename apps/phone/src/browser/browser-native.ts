@@ -13,7 +13,13 @@ export type AgentCommand =
   | { cmd: "scroll"; by: number }
   | { cmd: "wait"; text?: string; ms?: number }
   | { cmd: "read"; id?: string; offset?: number }
-  | { cmd: "find"; text: string };
+  | { cmd: "find"; text: string }
+  | { cmd: "box"; id?: string };
+
+/** A picture the app kept (a download the page offered, or a screenshot). Read it with captureRead, forget it with captureDelete. */
+export type CapturedFile = { id: string; mime: string; size: number; kind: "download" | "screenshot" };
+/** The part of the page's view to photograph, in the page's own pixels (what the `box` command measured). */
+export type CaptureCrop = { x: number; y: number; width: number; height: number; viewW: number; viewH: number };
 
 /** What the page-control extension answers. Protected fields never carry a value. */
 export type AgentResult = { ok: boolean; error?: string; [key: string]: unknown };
@@ -33,7 +39,12 @@ export type BrowserNative = {
   panelNavigate(options: { url: string }): Promise<void>;
   panelHistory(options: { action: "back" | "forward" | "reload" }): Promise<void>;
   agent(options: { command: AgentCommand }): Promise<AgentResult>;
+  /** Takes a picture of the part of the panel the page script measured; the picture is kept in the app. */
+  panelScreenshot(options: { crop: CaptureCrop }): Promise<CapturedFile>;
+  captureRead(options: { id: string }): Promise<{ base64: string; mime: string }>;
+  captureDelete(options: { id: string }): Promise<void>;
   addListener(event: "pageChanged", listener: (page: { url: string; title: string }) => void): Promise<PluginListenerHandle>;
+  addListener(event: "fileCaptured", listener: (file: CapturedFile) => void): Promise<PluginListenerHandle>;
 };
 
 export const nativeBrowser = registerPlugin<BrowserNative>("UltronBrowser");
