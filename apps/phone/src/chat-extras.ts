@@ -2,6 +2,7 @@ import { localArtifactUrl } from "./local-artifacts";
 import { saveToDevice, toast } from "./device-files";
 import { getLocalArtifact } from "./local-artifacts";
 import { downloadName } from "./media-names";
+import { photoCards, type PhotoItem } from "./photo-cards";
 
 /** Extra things a chat reply can carry: the model's thought, and generated pictures or videos shown inline like ChatGPT does. */
 
@@ -59,7 +60,19 @@ function lightbox(src: string, kind: "image" | "video", title: string): void {
 export function mediaCards(items: MediaItem[]): HTMLElement {
   const holder = document.createElement("div");
   holder.className = "media-cards";
-  for (const item of items) {
+  // Pictures are shown like photos in a messaging app (one set, tap to zoom). Videos and songs keep their own cards.
+  const pictures = items.filter((i) => i.kind === "image");
+  if (pictures.length) {
+    const sourceOf = (item: PhotoItem): Promise<string> => { const m = item as unknown as MediaItem; return m.remote ? (handlers ? handlers.resolve(m) : Promise.reject(new Error("storage is not ready"))) : localArtifactUrl(m.id); };
+    const downloadOf = async (item: PhotoItem): Promise<void> => {
+      const m = item as unknown as MediaItem;
+      const blob = m.remote ? await (handlers as MediaHandlers).fetchBlob(m) : (await getLocalArtifact(m.id))?.blob;
+      if (!blob) throw new Error("That picture is no longer on the device.");
+      toast((await saveToDevice(blob, downloadName(m))).message);
+    };
+    holder.append(photoCards(pictures as unknown as PhotoItem[], { source: sourceOf, download: downloadOf, notify: toast }));
+  }
+  for (const item of items.filter((i) => i.kind !== "image")) {
     const card = document.createElement("figure"); card.className = `media-card media-${item.kind}${item.remote ? " media-remote" : ""}`;
     const frame = document.createElement("div"); frame.className = "media-frame media-shimmer";
     const caption = document.createElement("figcaption"); caption.className = "media-caption";
