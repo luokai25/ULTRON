@@ -14,23 +14,27 @@ const work = { id: "aaaaaaaa", label: "Work Google", provider: "google", created
 const noUrl = { id: "bbbbbbbb", label: "Home", provider: "google", createdAt: "2026-01-01T00:00:00Z" };
 const other = { id: "cccccccc", label: "Shop", provider: "other", createdAt: "2026-01-01T00:00:00Z" };
 
-function setup({ replies = [JSON.stringify({ action: "done", summary: "Opened it." })], showFails = false, hang = false, delay = 0 } = {}) {
+function setup({ replies = [JSON.stringify({ action: "done", summary: "Opened it." })], showFails = false, hang = false, delay = 0, elements = [], onClick, withSave = false, shots = [], failRead } = {}) {
   const { document } = parseHTML("<!doctype html><html><body><div id='host'></div></body></html>");
   const host = document.getElementById("host");
-  const calls = []; const q = [...replies]; const controller = new AbortController(); const listeners = {};
+  const calls = []; const q = [...replies]; const controller = new AbortController(); const listeners = {}; const saved = [];
   const native = {
     panelShow: async (o) => { calls.push(["show", o]); if (showFails) throw new Error("no engine"); }, panelMove: async () => {}, panelHide: async () => { calls.push(["hide"]); }, panelNavigate: async (o) => { calls.push(["nav", o.url]); }, panelHistory: async () => {},
     wipe: async (o) => { calls.push(["wipe", o.accountId]); },
     addListener: async (name, fn) => { listeners[name] = fn; return { remove: async () => { delete listeners[name]; } }; },
-    agent: async ({ command }) => (command.cmd === "snapshot" ? { ok: true, url: "https://example.test/", title: "T", elements: [], text: "hi" } : { ok: true }),
+    agent: async ({ command }) => (command.cmd === "snapshot" ? { ok: true, url: "https://example.test/", title: "T", elements, text: "hi" } : command.cmd === "box" ? { ok: true, x: 10, y: 20, width: 300, height: 200, viewW: 400, viewH: 800 } : (onClick?.(command, listeners), { ok: true })),
+    panelScreenshot: async (o) => { calls.push(["shot", o.crop]); return shots.shift() ?? { id: "bbbbbbbbbbbbbbbb", mime: "image/png", size: 9, kind: "screenshot" }; },
+    captureRead: async (o) => { calls.push(["read", o.id]); if (o.id === failRead) throw new Error("gone"); return { base64: "iVBORw0KGgo=", mime: "image/png" }; },
+    captureDelete: async (o) => { calls.push(["delete", o.id]); },
   };
   const browser = createChatBrowser({
     accounts: () => [work, noUrl, other], availability: async () => ({ available: true }), native,
     complete: hang ? () => new Promise(() => {}) : async () => { if (delay) await new Promise((r) => setTimeout(r, delay)); return q.shift() ?? JSON.stringify({ action: "done", summary: "x" }); },
     log: new ActivityLog(), signal: controller.signal, cardHost: () => host, runner: createRunner(),
-    win: { addEventListener() {}, removeEventListener() {}, requestAnimationFrame: (f) => { f(); return 1; } },
+    win: { addEventListener() {}, removeEventListener() {}, requestAnimationFrame: (f) => { f(); return 1; } }, settleMs: 0,
+    ...(withSave ? { saveImage: async (blob, info) => { saved.push({ size: blob.size, type: blob.type, ...info }); return { id: `art${saved.length}`, kind: "image", title: info.title, prompt: info.prompt, mime: info.mime, source: "flow" }; } } : {}),
   });
-  return { browser, calls, controller, host, listeners };
+  return { browser, calls, controller, host, listeners, saved };
 }
 
 test("a link in the request is where the browser opens; the summary is the answer", async () => {
@@ -114,4 +118,66 @@ test("a new task replaces the card of an earlier one instead of stacking a secon
   assert.equal(t.host.querySelectorAll(".bpanel").length, 1, "only the new card is there");
   const order = t.calls.filter((c) => c[0] === "show" || c[0] === "hide").map((c) => c[0]);
   assert.deepEqual(order, ["show", "hide", "show"], "the old panel is closed before the new one opens");
+});
+
+/* ---------- Google Flow ---------- */
+
+const R = (o) => JSON.stringify(o);
+const flowReq = (account = work) => ({ goal: "Make a picture in Google Flow. Picture to make: a red fox. The owner's full request: \"make a picture of a red fox\". Save every picture you make.", account, skill: "flow", prompt: "a red fox" });
+const DL = [{ id: "e1", role: "button", name: "Download", state: [] }];
+const fireDownload = (id = "aaaaaaaaaaaaaaaa") => (command, listeners) => { if (command.cmd === "click") listeners.fileCaptured?.({ id, mime: "image/png", size: 5, kind: "download" }); };
+
+test("a Flow task opens Flow, tells the model about Flow, and shows a picture that Flow's own Download button produced", async () => {
+  const t = setup({ withSave: true, elements: DL, onClick: fireDownload(), replies: [R({ action: "click", id: "e1" }), R({ action: "done", summary: "Made a fox." })] });
+  const r = await t.browser.run(flowReq());
+  assert.equal(t.calls.find((c) => c[0] === "show")[1].url, "https://labs.google/fx/tools/flow");
+  assert.equal(typeof r, "object"); assert.equal(r.media.length, 1); assert.equal(r.media[0].kind, "image"); assert.equal(r.media[0].source, "flow");
+  assert.match(r.text, /Made a fox/);
+  assert.equal(t.saved.length, 1); assert.equal(t.saved[0].type, "image/png"); assert.equal(t.saved[0].prompt, "a red fox");
+  assert.deepEqual(t.calls.filter((c) => c[0] === "read" || c[0] === "delete"), [["read", "aaaaaaaaaaaaaaaa"], ["delete", "aaaaaaaaaaaaaaaa"]], "read once, then forgotten");
+});
+
+test("when Flow gives no download, save_image photographs the picture on screen", async () => {
+  const t = setup({ withSave: true, replies: [R({ action: "save_image" }), R({ action: "done", summary: "" })] });
+  const r = await t.browser.run(flowReq());
+  assert.deepEqual(t.calls.find((c) => c[0] === "shot")[1], { x: 10, y: 20, width: 300, height: 200, viewW: 400, viewH: 800 });
+  assert.equal(r.media.length, 1); assert.equal(r.text, "Here is your picture, made with Google Flow.");
+});
+
+test("real downloads are preferred; screenshots of the same pictures are dropped", async () => {
+  const t = setup({ withSave: true, elements: DL, onClick: fireDownload(), replies: [R({ action: "save_image" }), R({ action: "click", id: "e1" }), R({ action: "done", summary: "" })] });
+  const r = await t.browser.run(flowReq());
+  assert.equal(r.media.length, 1);
+  const ids = t.calls.filter((c) => c[0] === "delete").map((c) => c[1]).sort();
+  assert.deepEqual(ids, ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"], "the unused screenshot is thrown away too");
+  assert.deepEqual(t.calls.filter((c) => c[0] === "read").map((c) => c[1]), ["aaaaaaaaaaaaaaaa"]);
+});
+
+test("if nothing was saved the answer says so instead of claiming a picture", async () => {
+  const t = setup({ withSave: true, replies: [R({ action: "done", summary: "I generated the fox." })] });
+  const r = await t.browser.run(flowReq());
+  const text = typeof r === "string" ? r : r.text;
+  assert.equal(typeof r === "string" ? undefined : r.media, undefined); assert.match(text, /could not save a picture/i);
+});
+
+test("a picture that cannot be kept does not stop the others from being shown", async () => {
+  const t = setup({ withSave: true, failRead: "aaaaaaaaaaaaaaaa", elements: DL, onClick: (c, l) => { if (c.cmd === "click") { l.fileCaptured({ id: "aaaaaaaaaaaaaaaa", mime: "image/png", size: 5, kind: "download" }); l.fileCaptured({ id: "cccccccccccccccc", mime: "image/png", size: 5, kind: "download" }); } }, replies: [R({ action: "click", id: "e1" }), R({ action: "done", summary: "" })] });
+  const r = await t.browser.run(flowReq());
+  assert.equal(r.media.length, 1, "the one that could not be read is skipped");
+  assert.deepEqual(t.calls.filter((c) => c[0] === "delete").map((c) => c[1]).sort(), ["aaaaaaaaaaaaaaaa", "cccccccccccccccc"], "both are forgotten either way");
+});
+
+test("Flow only runs in a signed-in Google account, never as a guest or in another kind of account", async () => {
+  const t = setup({ withSave: true });
+  await assert.rejects(() => t.browser.run({ ...flowReq(), account: other }), /Google/);
+  await assert.rejects(() => t.browser.run({ ...flowReq(), account: GUEST_ACCOUNT }), /Google/);
+  assert.equal(t.calls.filter((c) => c[0] === "show").length, 0);
+});
+
+test("pictures saved before Stop are still shown, and the answer says so", async () => {
+  const t = setup({ withSave: true, elements: DL, delay: 80, onClick: fireDownload(), replies: [R({ action: "click", id: "e1" })] });
+  const run = t.browser.run(flowReq());
+  setTimeout(() => t.controller.abort(), 120);
+  const r = await run;
+  assert.match(r.text, /Stopped/); assert.match(r.text, /saved before/i); assert.equal(r.media.length, 1);
 });

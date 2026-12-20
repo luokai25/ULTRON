@@ -10,7 +10,7 @@ const reply = (o) => JSON.stringify(o);
 const never = () => new Promise(() => {});
 const within = async (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`${what} did not return within ${ms} ms`)), ms))]);
 
-function setup({ elements = [el("e1", "link", "Docs"), el("e2", "textbox", "Name"), el("e3", "button", "Send")], text = "Welcome", handler, replies = [], approve, waitForOwner, limits = {}, askImpl, navFails = false, searchEngine } = {}) {
+function setup({ elements = [el("e1", "link", "Docs"), el("e2", "textbox", "Name"), el("e3", "button", "Send")], text = "Welcome", handler, replies = [], approve, waitForOwner, limits = {}, askImpl, navFails = false, searchEngine, capture, skill } = {}) {
   const page = { url: "https://example.test/", title: "Example", elements, text };
   const calls = []; const prompts = []; const approvals = []; const navs = []; const history = [];
   const queue = [...replies];
@@ -21,7 +21,7 @@ function setup({ elements = [el("e1", "link", "Docs"), el("e2", "textbox", "Name
     ask: askImpl ?? (async (prompt) => { prompts.push(prompt); const next = queue.shift(); return typeof next === "function" ? next(prompt, page) : next ?? reply({ action: "done", summary: "nothing left" }); }),
     approve: approve ?? (async (req) => { approvals.push(req); return true; }),
     waitForOwner: waitForOwner ?? (async () => "continue"),
-    log, account: { id: "abcd1234", label: "Work Google" }, signal: controller.signal, sleep: async () => {}, limits, ...(searchEngine ? { searchEngine } : {}),
+    log, account: { id: "abcd1234", label: "Work Google" }, signal: controller.signal, sleep: async () => {}, limits, ...(searchEngine ? { searchEngine } : {}), ...(capture ? { capture } : {}), ...(skill ? { skill } : {}),
   };
   return { page, calls, prompts, approvals, navs, history, controller, log, deps };
 }
@@ -288,4 +288,83 @@ test("a long final answer keeps its line breaks", async () => {
   const t = setup({ replies: [reply({ action: "done", summary: "Results:\n1. A\n2. B" })] });
   const r = await runBrowserAgent("List", t.deps);
   assert.equal(r.summary, "Results:\n1. A\n2. B");
+});
+
+/* ---------- pictures and skills ---------- */
+
+function fakeCapture({ arrives = true, shotFails = false } = {}) {
+  const calls = []; let n = 0;
+  return { calls, count: () => n, prepare: async () => { calls.push("prepare"); }, shot: async (crop) => { calls.push(["shot", crop]); if (shotFails) throw new Error("no"); n++; },
+    waitForNew: async (since, ms, signal) => { calls.push(["wait", since, ms]); if (arrives) { n++; } return arrives; } };
+}
+const BOX = { ok: true, x: 20, y: 50, width: 300, height: 200, viewW: 400, viewH: 800 };
+
+test("save_image measures the picture on screen, photographs exactly that, and says how many are saved", async () => {
+  const cap = fakeCapture();
+  const t = setup({ capture: cap, handler: (c) => (c.cmd === "box" ? BOX : { ok: true }), replies: [reply({ action: "save_image", id: "e1" }), reply({ action: "done", summary: "ok" })] });
+  await runBrowserAgent("Save the fox", t.deps);
+  assert.deepEqual(cap.calls[0], "prepare");
+  assert.deepEqual(t.calls.filter((c) => c.cmd === "box"), [{ cmd: "box", id: "e1" }]);
+  assert.deepEqual(cap.calls[1], ["shot", { x: 20, y: 50, width: 300, height: 200, viewW: 400, viewH: 800 }]);
+  assert.match(t.prompts[1].user, /saved the picture e1 → ok \(a picture was saved\)/); assert.match(t.prompts[1].user, /Pictures saved so far: 1/);
+  assert.ok(t.log.entries().some((e) => e.kind === "tool" && /Save the picture/.test(e.title) && e.status === "done"));
+});
+
+test("save_image without an id takes the biggest picture in view", async () => {
+  const cap = fakeCapture();
+  const t = setup({ capture: cap, handler: (c) => (c.cmd === "box" ? BOX : { ok: true }), replies: [reply({ action: "save_image" }), reply({ action: "done", summary: "ok" })] });
+  await runBrowserAgent("Save it", t.deps);
+  assert.deepEqual(t.calls.filter((c) => c.cmd === "box"), [{ cmd: "box" }]);
+});
+
+test("if there is no picture to save, or it cannot be taken, the model is told and the run goes on", async () => {
+  const none = setup({ capture: fakeCapture(), handler: (c) => (c.cmd === "box" ? { ok: false, error: "no_image" } : { ok: true }), replies: [reply({ action: "save_image" }), reply({ action: "done", summary: "x" })] });
+  await runBrowserAgent("Save", none.deps);
+  assert.match(none.prompts[1].user, /no_image|big enough picture/i);
+  const failed = setup({ capture: fakeCapture({ shotFails: true }), handler: (c) => (c.cmd === "box" ? BOX : { ok: true }), replies: [reply({ action: "save_image" }), reply({ action: "done", summary: "x" })] });
+  await runBrowserAgent("Save", failed.deps);
+  assert.match(failed.prompts[1].user, /capture_failed|could not be saved/i);
+  const nocap = setup({ handler: (c) => (c.cmd === "box" ? BOX : { ok: true }), replies: [reply({ action: "save_image" }), reply({ action: "done", summary: "x" })] });
+  await runBrowserAgent("Save", nocap.deps);
+  assert.match(nocap.prompts[1].user, /capture_failed|could not be saved/i);
+});
+
+test("after a click on Download the run waits for the file the page offers, and tells the model whether it came", async () => {
+  const yes = fakeCapture({ arrives: true });
+  const t = setup({ capture: yes, elements: [el("e1", "button", "Download")], replies: [reply({ action: "click", id: "e1" }), reply({ action: "done", summary: "ok" })] });
+  await runBrowserAgent("Download it", t.deps);
+  assert.deepEqual(yes.calls.find((c) => c[0] === "wait").slice(0, 2), ["wait", 0]);
+  assert.ok(yes.calls.find((c) => c[0] === "wait")[2] >= 5000 && yes.calls.find((c) => c[0] === "wait")[2] <= 15000);
+  assert.match(t.prompts[1].user, /a file was saved/i); assert.match(t.prompts[1].user, /Pictures saved so far: 1/);
+  const no = fakeCapture({ arrives: false });
+  const t2 = setup({ capture: no, elements: [el("e1", "button", "Download")], replies: [reply({ action: "click", id: "e1" }), reply({ action: "done", summary: "ok" })] });
+  await runBrowserAgent("Download it", t2.deps);
+  assert.match(t2.prompts[1].user, /no file arrived/i);
+});
+
+test("an ordinary click does not wait for any file", async () => {
+  const cap = fakeCapture();
+  const t = setup({ capture: cap, replies: [reply({ action: "click", id: "e1" }), reply({ action: "done", summary: "ok" })] });
+  await runBrowserAgent("Open docs", t.deps);
+  assert.equal(cap.calls.filter((c) => c[0] === "wait").length, 0);
+});
+
+test("Stop while waiting for a download ends the run at once", async () => {
+  const cap = { count: () => 0, prepare: async () => {}, shot: async () => {}, waitForNew: () => new Promise(() => {}) };
+  const t = setup({ capture: cap, elements: [el("e1", "button", "Download")], replies: [reply({ action: "click", id: "e1" })] });
+  const run = runBrowserAgent("Download", t.deps);
+  setTimeout(() => t.controller.abort(), 30);
+  const r = await within(run, 500, "run");
+  assert.equal(r.status, "stopped");
+});
+
+test("a skill adds its guidance to the model's instructions and its own words that need the owner's OK, with a note for the question", async () => {
+  const skill = { name: "Google Flow", guidance: "Use Flow in Image mode.", extraRisky: /\b(create|generate)\b/i, approvalNote: "Making a picture in Google Flow: “a fox”" };
+  const t = setup({ skill, elements: [el("e1", "button", "Create")], replies: [reply({ action: "click", id: "e1" }), reply({ action: "done", summary: "ok" })] });
+  await runBrowserAgent("Make a fox", t.deps);
+  assert.match(t.prompts[0].system, /Skill: Google Flow/); assert.match(t.prompts[0].system, /Image mode/);
+  assert.equal(t.approvals.length, 1); assert.match(t.approvals[0].summary, /Create/); assert.match(t.approvals[0].summary, /Making a picture in Google Flow: “a fox”/);
+  const plain = setup({ elements: [el("e1", "button", "Create")], replies: [reply({ action: "click", id: "e1" }), reply({ action: "done", summary: "ok" })] });
+  await runBrowserAgent("x", plain.deps);
+  assert.equal(plain.approvals.length, 0);
 });

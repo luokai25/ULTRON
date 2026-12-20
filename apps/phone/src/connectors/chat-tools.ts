@@ -11,6 +11,7 @@ import { asksAboutConnections, connectedAppNames, connectionsStatusContext } fro
 import type { BrowserAccess } from "./browser-access";
 import { researchContext, webResearch } from "./web-research";
 import { detectBrowserTask, type IntentAccount } from "../browser/intent";
+import { detectFlowImage, flowGoal } from "../browser/flow-skill";
 
 /**
  * Gives normal chat its senses: it reads links the user pastes, searches the web when the question needs current facts,
@@ -19,7 +20,9 @@ import { detectBrowserTask, type IntentAccount } from "../browser/intent";
  */
 
 export type Source = { n: number; title: string; url: string };
-export type ToolContext = { context: string; sources: Source[]; usedWeb: boolean; usedConnectors: boolean; /** A finished answer written by the app itself; when present the chat model is not needed. */ directAnswer?: string; /** Files the tools found that the chat should show as a player or picture, not as a link. */ media?: DropboxMedia[] };
+export type ToolContext = { context: string; sources: Source[]; usedWeb: boolean; usedConnectors: boolean; /** A finished answer written by the app itself; when present the chat model is not needed. */ directAnswer?: string; /** Files the tools found, or pictures made, that the chat should show as a player or picture, not as a link. */ media?: Array<DropboxMedia | PhotoMedia> };
+/** A picture kept on the phone (made in Google Flow). */
+export type PhotoMedia = { id: string; kind: "image"; title: string; prompt?: string; mime: string; source?: string };
 
 export type ChatToolsDeps = {
   http: Http; parse: Parse; renderer?: Renderer | null;
@@ -36,7 +39,7 @@ export type ChatToolsDeps = {
   browser?: {
     accounts(): readonly IntentAccount[];
     available(): Promise<{ available: boolean; reason?: string }>;
-    run(request: { goal: string; account: IntentAccount }): Promise<string>;
+    run(request: { goal: string; account: IntentAccount; skill?: "flow"; prompt?: string }): Promise<string | { text: string; media?: PhotoMedia[] }>;
   };
 };
 
@@ -75,6 +78,21 @@ export async function gatherToolContext(text: string, history: Msg[], deps: Chat
   const parts: string[] = [];
   const cap = (): boolean => parts.join("").length > 11000;
 
+  // A picture is made with Google Flow in the owner's Google account, and only there: no other service, no fallback.
+  const flow = detectFlowImage(text, deps.browser ? deps.browser.accounts() : []);
+  if (flow.kind !== "none") {
+    if (!deps.browser) { out.directAnswer = "I make pictures with Google Flow, in the account browser of the Ultron Android app, and this version has no browser. Open Ultron on your phone to make pictures."; return out; }
+    const flowAvailability = await deps.browser.available();
+    if (!flowAvailability.available) { out.directAnswer = flowAvailability.reason ?? "The account browser is not available on this phone."; return out; }
+    if (flow.kind === "no_google_account") { out.directAnswer = "I make pictures with Google Flow, in your own Google account, so I need one that is signed in. Open Accounts & Browser in the menu, add your Google account and sign in, then ask me again. I do not use any other picture service."; return out; }
+    if (flow.kind === "choose") { out.directAnswer = `Which Google account should I use for Flow? You have: ${flow.accounts.map((a) => a.label).join(", ")}. Tell me which, for example “in my ${flow.accounts[0]!.label} account”, and what you want.`; return out; }
+    try {
+      const res = await deps.browser.run({ goal: flowGoal(flow.prompt, text), account: flow.account, skill: "flow", prompt: flow.prompt });
+      if (typeof res === "string") out.directAnswer = res; else { out.directAnswer = res.text; if (res.media?.length) out.media = res.media; }
+    } catch (e) { if (e instanceof DOMException && e.name === "AbortError") throw e; out.directAnswer = "I could not make the picture: " + (e instanceof Error ? e.message : "unknown error"); }
+    return out;
+  }
+
   // "Use the browser ..." or "... in my <account>": work in that account's browser panel. Decided by plain rules, not by a model.
   if (deps.browser) {
     const intent = detectBrowserTask(text, deps.browser.accounts());
@@ -82,7 +100,7 @@ export async function gatherToolContext(text: string, history: Msg[], deps: Chat
     if (intent.kind === "run") {
       const availability = await deps.browser.available();
       if (!availability.available) { out.directAnswer = availability.reason ?? "The account browser is not available on this phone."; return out; }
-      try { out.directAnswer = await deps.browser.run({ goal: intent.goal, account: intent.account }); }
+      try { const res = await deps.browser.run({ goal: intent.goal, account: intent.account }); out.directAnswer = typeof res === "string" ? res : res.text; }
       catch (e) { if (e instanceof DOMException && e.name === "AbortError") throw e; out.directAnswer = "I could not use the browser: " + (e instanceof Error ? e.message : "unknown error"); }
       return out;
     }

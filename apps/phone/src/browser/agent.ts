@@ -1,5 +1,5 @@
 import { MAX_STEPS, buildStepPrompt, decide, parseModelAction, toCommand, toNav, type ModelAction, type PageSnapshot, type SearchEngine, type SnapshotElement } from "./agent-policy";
-import type { AgentCommand, AgentResult } from "./browser-native";
+import type { AgentCommand, AgentResult, CaptureCrop } from "./browser-native";
 
 /**
  * The browser agent loop. Each round: look at the page, ask the model for ONE action, let the safety policy decide (allow, ask the
@@ -40,6 +40,19 @@ export type AgentDeps = {
   signal: AbortSignal;
   /** Where `search` goes. Defaults to DuckDuckGo. */
   searchEngine?: SearchEngine;
+  /** A skill: extra guidance for the model, extra words that need the owner's OK, and a note shown with each such question. */
+  skill?: { name: string; guidance: string; extraRisky?: RegExp; approvalNote?: string };
+  /** Keeping pictures: files the page offers, and screenshots of the picture on screen. */
+  capture?: {
+    /** How many pictures have been kept so far. */
+    count(): number;
+    /** Waits until more than `since` pictures are kept (a download arrived), up to `ms`. */
+    waitForNew(since: number, ms: number, signal: AbortSignal): Promise<boolean>;
+    /** Makes sure the browser view is on screen and settled before it is measured and photographed. */
+    prepare(): Promise<void>;
+    /** Photographs the measured part of the panel and keeps the picture. */
+    shot(crop: CaptureCrop): Promise<void>;
+  };
   limits?: Partial<AgentLimits>;
   sleep?: (ms: number) => Promise<void>;
 };
@@ -82,7 +95,7 @@ const ERROR_TEXT: Record<string, string> = {
   panel_hidden: "The browser panel was closed.", page_not_ready: "The page is not ready yet.", page_changed: "The page changed.", timeout: "The page did not answer in time.",
   protected_field: "That is a protected field.", unknown_id: "That element is gone.", not_visible: "That element is not visible.", disabled: "That control is disabled.",
   busy: "Another command is still running.", bad_command: "The command was not valid.", no_such_option: "That option is not in the list.", not_a_text_field: "That is not a text field.",
-  not_a_select: "That is not a list.", nav_failed: "That address could not be opened.", failed: "The page could not do that.",
+  not_a_select: "That is not a list.", nav_failed: "That address could not be opened.", capture_failed: "The picture could not be saved.", no_image: "There is no picture big enough on the page.", not_an_image: "That is not a picture.", too_small: "That picture is too small to save.", failed: "The page could not do that.",
 };
 const errorText = (code: unknown): string => ERROR_TEXT[String(code)] ?? "The page could not do that.";
 
@@ -98,6 +111,7 @@ function toSnapshot(r: AgentResult): PageSnapshot {
       const item: SnapshotElement = { id: e.id, role: clip(e.role, 20), name: clip(e.name, 80), state };
       if (!state.includes("protected") && typeof e.value === "string" && e.value) item.value = clip(e.value, 80);
       if (typeof e.href === "string" && e.href) item.href = clip(e.href, 90);
+      if (typeof e.size === "string" && e.size) item.size = clip(e.size, 12);
       if (typeof e.inputType === "string" && e.inputType) item.inputType = clip(e.inputType, 20);
       if (typeof e.placeholder === "string" && e.placeholder) item.placeholder = clip(e.placeholder, 60);
       if (Array.isArray(e.options)) item.options = e.options.filter((o): o is string => typeof o === "string").slice(0, 15).map((o) => clip(o, 40));
@@ -122,6 +136,7 @@ function describe(a: ModelAction, snap: PageSnapshot): { title: string; past: st
     case "scroll": { const t = "to" in a ? `to the ${a.to}` : a.by >= 0 ? "down" : "up"; return { title: `Scroll ${t}`, past: `scrolled ${t}` }; }
     case "wait": return { title: a.text ? `Wait for “${clip(a.text, 40)}”` : "Wait for the page", past: a.text ? `waited for “${clip(a.text, 40)}”` : "waited" };
     case "read": return { title: a.id ? `Read ${named(a.id)}` : a.offset ? "Read more of the page" : "Read the page", past: a.id ? `read ${a.id}` : a.offset ? `read the page from character ${a.offset}` : "read the page" };
+    case "save_image": return { title: "Save the picture", past: a.id ? `saved the picture ${a.id}` : "saved the biggest picture in view" };
     case "find": return { title: `Find “${clip(a.text, 40)}” on the page`, past: `looked for “${clip(a.text, 40)}” on the page` };
     case "goto": { const w = where(a.url); return { title: `Open ${w}`, past: `opened ${w}` }; }
     case "search": return { title: `Search for “${clip(a.query, 60)}”`, past: `searched for “${clip(a.query, 60)}”` };
@@ -168,6 +183,20 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
     return { ok: false, result: end("failed", "The page never became ready, so I stopped.") };
   }
 
+  /** Measures the picture on screen and keeps a screenshot of exactly that part of the panel. */
+  async function saveImage(id: string | undefined): Promise<AgentResult> {
+    const cap = deps.capture;
+    if (!cap) return { ok: false, error: "capture_failed" };
+    try {
+      await cap.prepare();
+      const box = await deps.native.agent({ command: id ? { cmd: "box", id } : { cmd: "box" } });
+      if (!box.ok) return { ok: false, error: String(box.error ?? "capture_failed") };
+      const crop: CaptureCrop = { x: Number(box.x), y: Number(box.y), width: Number(box.width), height: Number(box.height), viewW: Number(box.viewW), viewH: Number(box.viewH) };
+      await cap.shot(crop);
+      return { ok: true };
+    } catch { return { ok: false, error: "capture_failed" }; }
+  }
+
   for (let n = 1; n <= L.maxSteps; n++) {
     if (signal.aborted) return stopped();
     if (Date.now() - started > L.runMs) return end("limit", "Stopped because this run took too long.");
@@ -178,7 +207,7 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
     steps = n;
 
     const thought = log.start("thought", "Thinking about the next step", { account: account.label });
-    const prompt = buildStepPrompt({ goal, accountLabel: account.label, snapshot: snap, history, stepNo: n, maxSteps: L.maxSteps, notes, ...(readResult ? { readResult } : {}) });
+    const prompt = buildStepPrompt({ goal, accountLabel: account.label, snapshot: snap, history, stepNo: n, maxSteps: L.maxSteps, notes, ...(readResult ? { readResult } : {}), ...(deps.capture ? { saved: deps.capture.count() } : {}), ...(deps.skill ? { skill: { name: deps.skill.name, guidance: deps.skill.guidance } } : {}) });
     readResult = "";
     let text: string;
     try {
@@ -222,7 +251,7 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
     const key = JSON.stringify(action) + "|" + snap.url + "|" + (snap.scroll?.y ?? "") + "|" + snap.text.length + "|" + snap.elements.length;
     repeat = key === lastKey ? repeat + 1 : 1; lastKey = key;
 
-    const decision = decide(action, snap);
+    const decision = decide(action, snap, deps.skill?.extraRisky ? { extraRisky: deps.skill.extraRisky } : {});
     if (decision.kind === "refuse") {
       const row = log.start("tool", info.title, { account: account.label });
       log.finish(row, { status: "error", title: `Not allowed: ${info.title}`, detail: decision.reason });
@@ -234,8 +263,9 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
     if (repeat >= REPEAT_FAIL) return end("failed", "I was going in circles, repeating the same action, so I stopped.");
     const row = log.start("tool", info.title, { account: account.label, ...(action.action === "type" ? { detail: `Typed: ${clip(action.text, 200)}` } : {}) });
     if (decision.kind === "approve") {
-      log.setStatus(row, "waiting"); log.setTitle(row, `Waiting for your approval: ${decision.summary}`);
-      const raced = await raceStop(deps.approve({ summary: decision.summary, account: account.label }, signal), signal);
+      const question = deps.skill?.approvalNote ? `${decision.summary}. ${deps.skill.approvalNote}` : decision.summary;
+      log.setStatus(row, "waiting"); log.setTitle(row, `Waiting for your approval: ${question}`);
+      const raced = await raceStop(deps.approve({ summary: question, account: account.label }, signal), signal);
       if (raced.stopped) return stopped();
       if (raced.value !== true) {
         log.finish(row, { status: "error", title: `Declined: ${decision.summary}`, detail: "You said no, so it was not done." });
@@ -257,10 +287,14 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
 
     const nav = toNav(action, engine);
     const command = nav ? null : toCommand(action);
-    if (!nav && !command) return end("failed", "The model asked for something the browser cannot do.");
+    if (!nav && !command && action.action !== "save_image") return end("failed", "The model asked for something the browser cannot do.");
+    const keptBefore = deps.capture?.count() ?? 0;
+    const clicked = action.action === "click" ? snap.elements.find((x) => x.id === action.id) : undefined;
+    const expectsFile = !!deps.capture && !!clicked && /\b(download|save|export)\b/i.test(clicked.name);
     let result: AgentResult;
     try {
-      const work: Promise<AgentResult> = nav
+      const work: Promise<AgentResult> = action.action === "save_image" ? saveImage(action.id)
+        : nav
         ? (nav.kind === "goto" ? deps.native.panelNavigate({ url: nav.url }) : deps.native.panelHistory({ action: nav.action })).then((): AgentResult => ({ ok: true }), (): AgentResult => ({ ok: false, error: "nav_failed" }))
         : deps.native.agent({ command: command! });
       const raced = await raceStop(limit(work, L.nativeMs, "The page"), signal);
@@ -272,7 +306,14 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
     if (result.ok) {
       failed = 0; refused = 0;
       log.finish(row, { detail: action.action === "wait" && result.found === false ? "The text did not appear." : "Done." });
-      history.push(`step ${n}: ${info.past} → ok${action.action === "wait" && result.found === false ? " (the text did not appear)" : ""}`);
+      let fileNote = "";
+      if (action.action === "save_image") fileNote = " (a picture was saved)";
+      if (expectsFile && deps.capture) {
+        const got = await raceStop(deps.capture.waitForNew(keptBefore, 10_000, signal), signal);
+        if (got.stopped) return stopped();
+        fileNote = got.value ? " (a file was saved)" : " (no file arrived: the page may want another click, such as choosing a size; otherwise use save_image on the open picture)";
+      }
+      history.push(`step ${n}: ${info.past} → ok${action.action === "wait" && result.found === false ? " (the text did not appear)" : ""}${fileNote}`);
       if (action.action === "read" && typeof result.text === "string") {
         readResult = result.text + (typeof result.next === "number" ? `\n[More of this page is available: read with offset ${result.next} (of ${String(result.total ?? "?")} characters)]` : "");
       }

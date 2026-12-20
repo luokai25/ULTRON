@@ -1,4 +1,4 @@
-# Accounts & Browser (milestones 0, 1 and 2)
+# Accounts & Browser (milestones 0 to 3)
 
 Ultron has its own browser, so you can sign in to as many accounts as you like (Google, Flow and any other site) and let Ultron use
 them. **You** always do the signing in. From milestone 1, Ultron can also work in a signed-in account's browser while you watch (see
@@ -83,6 +83,29 @@ chat never leaves a browser floating on its own.
 - Pinned by tests: `browser-native-guard`, `page-agent`, `browser-agent-policy`, `browser-agent`, `browser-intent`,
   `browser-panel-ui`, `browser-chat-run`, `chat-tools-browser`.
 
+## Pictures with Google Flow (milestone 3)
+
+Ask for a picture in chat: `make a picture of a red fox in the snow`, `draw me a dragon over a castle`, `create a logo for my bakery`.
+Ultron makes it in **Google Flow, in your own signed-in Google account**, in the browser panel while you watch. This is the only way it
+makes pictures: the old free services (Pollinations, the AI Horde) and the slideshow video maker are gone, and there is no fallback. With
+no Google account signed in, Ultron says so and tells you where to add one (Accounts & Browser).
+
+What happens: Ultron opens Flow, makes sure it is in Image mode, types the description, and **asks you before pressing Create** (it uses
+part of your Flow limit or credits; the question names the picture). It waits for the result, then keeps the pictures in one of two ways:
+
+1. **Flow's own Download button.** The app keeps the picture file the page offers (only real pictures, judged by the file's own bytes,
+   up to 25 MB each and 12 at a time, in the app's private storage; nothing goes to the phone's shared storage).
+2. **A screenshot of exactly the picture on screen**, if there is no Download button or no file arrives. This is lower quality, so
+   downloads are preferred, and screenshots of the same pictures are dropped when a real download exists.
+
+The pictures then appear in the chat like photos sent in a messaging app: **tap one to open it full screen**, pinch or double-tap to zoom,
+drag to move, swipe (or the arrows) to the next one, **Download** saves it to your phone's Downloads, and every picture also has a small
+download button on it. Pictures are stored on the phone with the conversation. If a task is stopped, pictures saved before that are still
+shown, and the answer never claims a picture that was not saved.
+
+If Flow itself says no (a content rule, no credits, the daily limit), Ultron tells you exactly what Flow said and stops. Videos are not
+made yet.
+
 ## What Ultron can and cannot see
 
 - The app keeps only a list: an id, the name, when you last opened it and the last page's address **without** its query or fragment
@@ -111,6 +134,7 @@ These rules are pinned by `test/browser-native-guard.test.mjs`.
 
 ## Next milestones
 
-1. A Google Flow skill on top of this: pictures and video in chat, the products tab and book covers.
-2. Downloads from a page into the phone's Downloads folder, saving results as files, and passkeys.
-3. Looking at the page as a picture (screenshots) for pages that are mostly images or canvases.
+1. Flow for book covers and illustrations in the ebook builder.
+2. Saving other results as files, and passkeys.
+3. Video with Flow (the same way: ask, approve, watch, get the file in the chat with a player).
+4. Looking at pages as pictures for pages that are mostly images or canvases.

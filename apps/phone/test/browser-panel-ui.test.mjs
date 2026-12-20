@@ -195,3 +195,14 @@ test("if a menu or anything else is drawn over the card, the browser steps out o
   assert.deepEqual(t.calls.at(-1), ["move", { rect: { x: 10, y: 100, width: 300, height: 260 } }]);
   await t.ui.close();
 });
+
+test("reveal brings the browser view back if it was folded away and waits for it to settle before it is measured", async () => {
+  const t = setup({ settleMs: 0 });
+  await t.ui.open("aaaaaaaa", "https://example.test/");
+  t.click(".bpanel-toggle"); await tick();
+  assert.match(t.host.querySelector(".bpanel").className, /collapsed/);
+  await t.ui.reveal();
+  assert.doesNotMatch(t.host.querySelector(".bpanel").className, /collapsed/);
+  assert.deepEqual(t.calls.at(-1), ["move", { rect: { x: 10, y: 100, width: 300, height: 260 } }]);
+  await t.ui.reveal();   // already visible: nothing breaks
+});

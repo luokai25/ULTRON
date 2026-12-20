@@ -199,3 +199,34 @@ test("the prompt shows where links go, field details, how far down the page is, 
   assert.match(p.system, /goto/); assert.match(p.system, /search/); assert.match(p.system, /find/); assert.match(p.system, /note/);
   assert.match(p.system, /cookie/i);
 });
+
+/* ---------- pictures and skills ---------- */
+
+test("saving the picture on screen is read from the reply, and is allowed", () => {
+  assert.deepEqual(parseModelAction('{"action":"save_image"}').action, { action: "save_image" });
+  assert.deepEqual(parseModelAction('{"action":"save_image","id":"e7"}').action, { action: "save_image", id: "e7" });
+  assert.equal(parseModelAction('{"action":"save_image","id":"#pic"}').ok, false);
+  assert.equal(decide({ action: "save_image" }, snap([])).kind, "allow");
+  assert.equal(toCommand({ action: "save_image" }), null, "it is not a page command: the app takes the picture");
+  assert.deepEqual(toCommand({ action: "click", id: "e1" }), { cmd: "click", id: "e1" });
+});
+
+test("a skill can add words that need the owner's OK, on top of the built-in ones", () => {
+  const s = snap([el("e1", "button", "Create"), el("e2", "button", "Download"), el("e3", "button", "New project")]);
+  assert.equal(decide(click("e1"), s).kind, "allow", "without the skill 'Create' is an ordinary button");
+  const extra = { extraRisky: /\b(create|generate)\b/i };
+  const d = decide(click("e1"), s, extra);
+  assert.equal(d.kind, "approve"); assert.match(d.summary, /Create/);
+  assert.equal(decide(click("e2"), s, extra).kind, "allow"); assert.equal(decide(click("e3"), s, extra).kind, "allow");
+});
+
+test("the prompt names the pictures on the page with their size, tells how many are saved, and carries the skill's guidance", () => {
+  const s = snap([el("e1", "image", "A red fox", [], { size: "300x200" })]);
+  const p = buildStepPrompt({ goal: "g", accountLabel: "a", snapshot: s, history: [], stepNo: 1, saved: 2, skill: { name: "Google Flow", guidance: "Open Flow, type the prompt, then download." } });
+  assert.match(p.user, /e1 image "A red fox" 300x200/);
+  assert.match(p.user, /Pictures saved so far: 2/);
+  assert.match(p.system, /Skill: Google Flow/); assert.match(p.system, /Open Flow, type the prompt/);
+  assert.match(p.system, /save_image/);
+  const plain = buildStepPrompt({ goal: "g", accountLabel: "a", snapshot: snap([]), history: [], stepNo: 1 });
+  assert.doesNotMatch(plain.system, /Skill:/); assert.doesNotMatch(plain.user, /Pictures saved/);
+});

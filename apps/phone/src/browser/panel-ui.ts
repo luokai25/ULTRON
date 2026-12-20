@@ -20,6 +20,8 @@ export type PanelUiOptions = {
   measure?: Measure;
   /** How often the card checks that it is still on screen and where it is. */
   watchMs?: number;
+  /** How long reveal waits for the browser view to settle on screen before it is measured. */
+  settleMs?: number;
   /** Called once when the card is closed (for example to wipe a guest browser). */
   onClose?: () => void;
 };
@@ -144,6 +146,12 @@ export function mountBrowserPanel(host: HTMLElement, opts: PanelUiOptions) {
     waitForOwner: (text: string, signal: AbortSignal): Promise<"continue" | "stop"> => {
       setCollapsed(false); // the owner has to be able to see the page to do his part
       return question<"continue" | "stop">(text, [{ cls: "bpanel-continue", label: "Continue", value: "continue" }, { cls: "bpanel-no", label: "Stop", value: "stop" }], "stop", signal);
+    },
+    /** Makes sure the browser view is on screen and has settled, so what is on it can be measured and photographed. */
+    async reveal(): Promise<void> {
+      const wasFolded = collapsed;
+      setCollapsed(false);
+      await new Promise<void>((r) => setTimeout(r, wasFolded ? (opts.settleMs ?? 400) : Math.min(opts.settleMs ?? 400, 150)));
     },
     /** Shows which site the panel is on: the site only, never the rest of the address. */
     setPage(url: string, _title?: string): void {

@@ -45,3 +45,44 @@ test("an agent that fails gives a plain message, and Stop (an abort) still propa
   assert.match(failing.directAnswer, /could not|couldn't/i); assert.match(failing.directAnswer, /engine crashed/);
   await assert.rejects(() => ct.gatherToolContext("use the browser to open example.com", [], base({ browser: { accounts: () => [work], available: async () => ({ available: true }), run: async () => { throw new DOMException("Stopped", "AbortError"); } } })), { name: "AbortError" });
 });
+
+/* ---------- pictures are made with Google Flow, and only with Google Flow ---------- */
+
+const flowDeps = (over = {}) => ({ accounts: () => [work], available: async () => ({ available: true }), run: async () => ({ text: "Here is your picture, made with Google Flow.", media: [{ id: "art1", kind: "image", title: "fox", mime: "image/png", source: "flow" }] }), ...over });
+
+test("a request for a picture goes to Flow in the Google account, and the pictures come back with the answer", async () => {
+  const runs = [];
+  const out = await ct.gatherToolContext("make a picture of a red fox in the snow", [], base({ browser: flowDeps({ run: async (req) => { runs.push(req); return { text: "Here is your picture, made with Google Flow.", media: [{ id: "art1", kind: "image", title: "fox", mime: "image/png", source: "flow" }] }; } }) }));
+  assert.equal(runs[0].skill, "flow"); assert.equal(runs[0].account.id, work.id); assert.match(runs[0].prompt, /red fox in the snow/); assert.match(runs[0].goal, /Google Flow/);
+  assert.match(out.directAnswer, /made with Google Flow/); assert.equal(out.media.length, 1); assert.equal(out.media[0].id, "art1");
+});
+
+test("without a signed-in Google account it says what to do, and nothing else is tried", async () => {
+  let ran = false;
+  const out = await ct.gatherToolContext("make a picture of a red fox", [], base({ browser: flowDeps({ accounts: () => [], run: async () => { ran = true; return "x"; } }) }));
+  assert.equal(ran, false); assert.match(out.directAnswer, /Google Flow/); assert.match(out.directAnswer, /Accounts & Browser/); assert.equal(out.media, undefined);
+});
+
+test("with several Google accounts it asks which one for Flow", async () => {
+  const home = { id: "bbbbbbbb", label: "Home Google", provider: "google" };
+  const out = await ct.gatherToolContext("make a picture of a red fox", [], base({ browser: flowDeps({ accounts: () => [work, home] }) }));
+  assert.match(out.directAnswer, /Which Google account/); assert.match(out.directAnswer, /Home Google/);
+});
+
+test("on a build without the account browser, a picture request is declined plainly instead of using anything else", async () => {
+  const out = await ct.gatherToolContext("make a picture of a red fox", [], base({}));
+  assert.match(out.directAnswer, /Google Flow/); assert.match(out.directAnswer, /Android app/i);
+});
+
+test("if the browser cannot run on this phone it says why; a plain-text result still works", async () => {
+  const no = await ct.gatherToolContext("make a picture of a fox", [], base({ browser: flowDeps({ available: async () => ({ available: false, reason: "The browser engine is built for 64-bit ARM phones." }) }) }));
+  assert.match(no.directAnswer, /64-bit ARM/);
+  const plain = await ct.gatherToolContext("make a picture of a fox", [], base({ browser: flowDeps({ run: async () => "Stopped." }) }));
+  assert.equal(plain.directAnswer, "Stopped."); assert.equal(plain.media, undefined);
+});
+
+test("ordinary chat and video requests are not sent to Flow", async () => {
+  let ran = false;
+  for (const t of ["how do I draw a fox in procreate?", "make a video of a fox", "write a poem"]) await ct.gatherToolContext(t, [], base({ browser: flowDeps({ run: async () => { ran = true; return "x"; } }) }));
+  assert.equal(ran, false);
+});

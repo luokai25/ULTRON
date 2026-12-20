@@ -2762,6 +2762,11 @@ async function submitTurn(raw: string): Promise<void> {
       browser: createChatBrowser({
         accounts: () => browserAccounts.list(), availability: () => browserAccounts.availability(), native: nativeBrowser, complete: toolComplete,
         log: activity, signal: turnController.signal, runner: browserRunner,
+        saveImage: async (blob, info) => {
+          const ext = info.mime.includes("png") ? "png" : info.mime.includes("webp") ? "webp" : info.mime.includes("gif") ? "gif" : "jpg";
+          const meta = await saveLocalArtifact({ name: `ultron-flow-${Date.now()}.${ext}`, blob, mimeType: info.mime, description: info.prompt, metadata: { source: "google-flow" } });
+          return { id: meta.id, kind: "image", title: info.title, prompt: info.prompt, mime: info.mime, source: "flow" };
+        },
         cardHost: () => req<HTMLElement>("#browser-dock"),
       }),
       status: (label) => { activityFeed.say(label); renderLiveEvent(reply.body, { type: "thinking", stage: "tools", label }); },
