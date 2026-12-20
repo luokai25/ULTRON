@@ -1,7 +1,7 @@
 /*
  * Ultron page agent (content script, built into the app).
  *
- * Answers a FIXED list of commands from the app: snapshot, click, type, select, scroll, wait, read, find, box. Nothing here is reachable
+ * Answers a FIXED list of commands from the app: snapshot, click, type, select, scroll, wait, read, find, box, where. Nothing here is reachable
  * from the page: it is an isolated content script, it registers no page-visible functions, and it only answers the app over the
  * native channel it opened itself. It never reads cookies, storage or the network, and it never reports the value of a password,
  * code or card field. Whether an action is allowed is decided by the app (the safety policy), not here, except that protected
@@ -368,7 +368,22 @@
       return { ok: true, source: "page", x: Math.round(left), y: Math.round(top), width: Math.round(right - left), height: Math.round(bottom - top), viewW: viewW, viewH: viewH };
     }
 
-    var COMMANDS = { snapshot: snapshot, click: cmdClick, type: cmdType, select: cmdSelect, scroll: cmdScroll, wait: cmdWait, read: cmdRead, find: cmdFind, box: cmdBox };
+    /** Where a control is on screen (the part in view), so the app can tap it with a real touch, the way a person would. */
+    function cmdWhere(msg) {
+      var t = target(msg); if (t.err) return fail(t.err);
+      var el = t.el;
+      if (!isVisible(el)) return fail("not_visible");
+      if (isProtected(el)) return fail("protected_field");
+      if (typeof el.scrollIntoView === "function") { try { el.scrollIntoView({ block: "center" }); } catch (e) { /* ignore */ } }
+      var rect = rectOf(el), docEl = doc.documentElement;
+      var viewW = Math.round(win.innerWidth || (docEl && docEl.clientWidth) || 0), viewH = Math.round(win.innerHeight || (docEl && docEl.clientHeight) || 0);
+      if (!rect || !viewW || !viewH) return fail("not_visible");
+      var left = Math.max(0, rect.left), top = Math.max(0, rect.top), right = Math.min(viewW, rect.left + rect.width), bottom = Math.min(viewH, rect.top + rect.height);
+      if (right - left < 4 || bottom - top < 4) return fail("not_visible");
+      return { ok: true, source: "page", x: Math.round(left), y: Math.round(top), width: Math.round(right - left), height: Math.round(bottom - top), viewW: viewW, viewH: viewH };
+    }
+
+    var COMMANDS = { snapshot: snapshot, click: cmdClick, type: cmdType, select: cmdSelect, scroll: cmdScroll, wait: cmdWait, read: cmdRead, find: cmdFind, box: cmdBox, where: cmdWhere };
 
     function handle(msg) {
       try {

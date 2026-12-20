@@ -332,3 +332,34 @@ test("box only reports the part that is on screen, and refuses what it cannot ca
   small.document.querySelector("img").getBoundingClientRect = rectOf(0, 0, 40, 40);
   assert.equal((await small.agent.handle({ cmd: "box" })).error, "no_image");
 });
+
+/* ---------- where a control is, so the app can tap it for real ---------- */
+
+test("where says where a control is on screen, after bringing it into view", async () => {
+  const p = page(`<button id="a">Create</button><div id="c" contenteditable="true" aria-label="Prompt"></div><button id="h" hidden>Hidden</button><input type="password" id="pw" aria-label="Password">`);
+  p.window.innerWidth = 400; p.window.innerHeight = 800;
+  const el = (id, r) => { p.document.getElementById(id).getBoundingClientRect = rectOf(...r); };
+  el("a", [300, 700, 80, 40]); el("c", [20, 600, 360, 80]); el("h", [0, 0, 50, 50]); el("pw", [20, 100, 200, 40]);
+  let scrolled = 0; p.document.getElementById("a").scrollIntoView = () => { scrolled++; };
+  const s = await p.snap(); const id = (n) => p.find(s, (e) => e.name === n).id;
+  assert.deepEqual(await p.agent.handle({ cmd: "where", id: id("Create") }), { ok: true, source: "page", x: 300, y: 700, width: 80, height: 40, viewW: 400, viewH: 800 });
+  assert.equal(scrolled, 1);
+  assert.deepEqual((await p.agent.handle({ cmd: "where", id: id("Prompt") })).width, 360);
+  assert.equal((await p.agent.handle({ cmd: "where", id: id("Password") })).error, "protected_field", "the app never taps a password field for Ultron");
+  assert.equal((await p.agent.handle({ cmd: "where", id: "e999" })).error, "unknown_id");
+  assert.equal((await p.agent.handle({ cmd: "where" })).ok, false);
+});
+
+test("where reports only the part that is on screen, and refuses what cannot be tapped", async () => {
+  const p = page(`<button id="a">Cut</button><button id="b">Gone</button><button id="c">Tiny</button><button id="d">Hidden</button>`);
+  p.window.innerWidth = 400; p.window.innerHeight = 800;
+  p.document.getElementById("a").getBoundingClientRect = rectOf(-20, 760, 100, 100);
+  p.document.getElementById("b").getBoundingClientRect = rectOf(500, 900, 100, 40);
+  p.document.getElementById("c").getBoundingClientRect = rectOf(10, 10, 2, 2);
+  p.document.getElementById("d").setAttribute("hidden", "");
+  const s = await p.snap(); const id = (n) => p.find(s, (e) => e.name === n)?.id;
+  const cut = await p.agent.handle({ cmd: "where", id: id("Cut") });
+  assert.deepEqual([cut.x, cut.y, cut.width, cut.height], [0, 760, 80, 40]);
+  assert.equal((await p.agent.handle({ cmd: "where", id: id("Gone") })).error, "not_visible");
+  assert.equal((await p.agent.handle({ cmd: "where", id: id("Tiny") })).error, "not_visible");
+});

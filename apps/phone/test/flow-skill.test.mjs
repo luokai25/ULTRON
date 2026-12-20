@@ -44,8 +44,8 @@ test("the skill knows where Flow is, how to work in it, and when to hand over to
 
 test("pressing Create or Generate in Flow needs the owner's OK, with a note saying what will be made; Download and Open do not", () => {
   const s = f.flowSkill("a red fox in the snow");
-  for (const name of ["Create", "Generate", "Generate image", "Extend", "Animate", "Get credits", "Upgrade"]) assert.match(name, s.extraRisky, name);
-  for (const name of ["Download", "Open", "New project", "Settings", "Image", "Share"]) assert.doesNotMatch(name, s.extraRisky, name);
+  for (const name of ["Create", "Generate", "Generate image", "Extend", "Animate", "Get credits", "Upgrade", "بدء الإنشاء", "إنشاء", "الإنشاء", "توليد", "Créer", "Crear", "Erstellen"]) assert.match(name, s.extraRisky, name);
+  for (const name of ["Download", "Open", "New project", "Settings", "Image", "Share", "تنزيل", "فتح", "مشروع جديد", "الإعدادات", "Télécharger", "Descargar"]) assert.doesNotMatch(name, s.extraRisky, name);
   assert.match(s.approvalNote, /Google Flow/); assert.match(s.approvalNote, /red fox in the snow/);
   assert.ok(f.flowSkill("x".repeat(500)).approvalNote.length < 300);
 });

@@ -47,19 +47,44 @@ const clipLines = (s: unknown, n: number): string => String(s ?? "").replace(/[\
 
 /* ---------- reading the model's reply ---------- */
 
-/** The first complete {...} object in the text, respecting quotes, or null. */
-function firstJsonObject(text: string): string | null {
-  const start = text.indexOf("{");
-  if (start < 0) return null;
-  let depth = 0; let inString = false; let escaped = false;
-  for (let i = start; i < text.length; i++) {
-    const c = text[i]!;
-    if (inString) { if (escaped) escaped = false; else if (c === "\\") escaped = true; else if (c === '"') inString = false; continue; }
-    if (c === '"') inString = true;
-    else if (c === "{") depth++;
-    else if (c === "}" && --depth === 0) return text.slice(start, i + 1);
+/** Every complete {...} object in the text, in order, respecting quotes. */
+function jsonCandidates(text: string): string[] {
+  const out: string[] = [];
+  let from = 0;
+  while (from < text.length) {
+    const start = text.indexOf("{", from);
+    if (start < 0) break;
+    let depth = 0; let inString = false; let escaped = false; let end = -1;
+    for (let i = start; i < text.length; i++) {
+      const c = text[i]!;
+      if (inString) { if (escaped) escaped = false; else if (c === "\\") escaped = true; else if (c === '"') inString = false; continue; }
+      if (c === '"') inString = true;
+      else if (c === "{") depth++;
+      else if (c === "}" && --depth === 0) { end = i; break; }
+    }
+    if (end < 0) { from = start + 1; continue; }
+    out.push(text.slice(start, end + 1));
+    from = end + 1;
+  }
+  return out;
+}
+
+/** JSON as models really write it: curly quotes and trailing commas are forgiven. */
+function parseLoose(raw: string): Record<string, unknown> | null {
+  const attempts = [raw, raw.replace(/[\u201c\u201d]/g, '"').replace(/,\s*([}\]])/g, "$1")];
+  for (const t of attempts) {
+    try { const v: unknown = JSON.parse(t); if (v && typeof v === "object" && !Array.isArray(v)) return v as Record<string, unknown>; } catch { /* try the next form */ }
   }
   return null;
+}
+
+/** The first object in the reply that names an action. Reasoning in <think> tags and other braces in the text are skipped. */
+function findActionObject(reply: string): { found: Record<string, unknown> } | { error: string } {
+  const text = reply.replace(/<think>[\s\S]*?<\/think>/gi, " ").replace(/<think>[\s\S]*$/i, " ");
+  const candidates = jsonCandidates(text);
+  if (!candidates.length) return { error: "The reply had no action in it." };
+  for (const c of candidates) { const o = parseLoose(c); if (o && typeof o.action === "string") return { found: o }; }
+  return { error: "The action was not valid JSON." };
 }
 
 const num = (v: unknown, lo: number, hi: number): number | null => (typeof v === "number" && Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : null);
@@ -74,11 +99,9 @@ export function parseModelAction(reply: unknown): { ok: true; action: ModelActio
 
 function parseAction(reply: unknown): { ok: true; action: ModelAction; why: string; note?: string } | { ok: false; error: string } {
   if (typeof reply !== "string") return { ok: false, error: "The model gave no reply." };
-  const raw = firstJsonObject(reply);
-  if (!raw) return { ok: false, error: "The reply had no action in it." };
-  let o: Record<string, unknown>;
-  try { const parsed: unknown = JSON.parse(raw); if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("x"); o = parsed as Record<string, unknown>; }
-  catch { return { ok: false, error: "The action was not valid JSON." }; }
+  const f = findActionObject(reply);
+  if ("error" in f) return { ok: false, error: f.error };
+  const o = f.found;
   const why = clip(o.why, MAX_WHY);
   const note = clip(o.note, MAX_WHY);
   const id = (): string | null => (typeof o.id === "string" && ID.test(o.id) ? o.id : null);
@@ -190,14 +213,25 @@ const WORDS = [
   "upgrade", "donate", "transfer", "delete", "remove", "erase", "confirm", "approve", "authorize", "authorise", "accept", "agree", "allow", "grant",
   "generate", "create video", "upscale", "book", "reserve", "enroll", "sign up", "register",
 ];
-const RISKY = new RegExp(`\\b(?:${WORDS.join("|")})(?:s|es|ing|ed)?\\b`, "i");
+/** "Not next to a letter or digit": \b only understands English letters, so Arabic and accented words need this instead. */
+const B = "(?<![\\p{L}\\p{N}_])";
+const A = "(?![\\p{L}\\p{N}_])";
+const ARABIC_PREFIX = "(?:ال|لل|ب|و|ل)?";
+const ARABIC_RISKY = ["إرسال", "ارسال", "نشر", "شراء", "اشتر", "دفع", "اشتراك", "حذف", "إزالة", "ازالة", "تأكيد", "تاكيد", "ترقية", "تبرع", "مشاركة", "توليد", "قبول", "موافقة", "سماح", "حجز"];
+const OTHER_RISKY = [
+  "envoyer", "publier", "acheter", "payer", "commander", "abonner", "supprimer", "confirmer", "partager", "accepter", "autoriser", "générer", "réserver", "reserver",
+  "enviar", "publicar", "comprar", "pagar", "pedir", "suscribir", "suscribirse", "eliminar", "borrar", "confirmar", "compartir", "aceptar", "permitir", "generar", "reservar",
+  "senden", "veröffentlichen", "kaufen", "bezahlen", "bestellen", "abonnieren", "löschen", "bestätigen", "teilen", "akzeptieren", "erlauben", "generieren", "buchen",
+  "assinar", "excluir", "apagar", "compartilhar", "aceitar", "gerar",
+];
+const RISKY = new RegExp(`(?:${B}(?:${WORDS.join("|")})(?:s|es|ing|ed)?${A})|(?:${B}${ARABIC_PREFIX}(?:${ARABIC_RISKY.join("|")})${A})|(?:${B}(?:${OTHER_RISKY.join("|")})${A})`, "iu");
 const TEXT_ROLES = new Set(["textbox", "combobox", "searchbox"]);
 const FIELD_ROLES = new Set(["textbox", "combobox", "searchbox", "select", "listbox"]);
 const SEARCHY = /\b(search|find|query|filter|look ?up)\b/i;
 
-const CONSENT_NAME = /^(?:accept|agree|allow|reject|decline|deny|refuse|got it|ok|okay|i agree|i accept|continue)(?: all)?(?: (?:and )?(?:continue|cookies?))?$|\bcookies?\b|\bconsent\b/i;
-const CONSENT_PAGE = /\b(cookies?|consent)\b/i;
-const CONSENT_WORDS = /\b(accept|agree|allow|reject|decline|deny|refuse|all|cookies?|consent|and|continue|manage|preferences|necessary|only|essential|i|ok|okay|got|it|optional|non|settings)\b/gi;
+const CONSENT_NAME = /^(?:accept|agree|allow|reject|decline|deny|refuse|got it|ok|okay|i agree|i accept|continue)(?: all)?(?: (?:and )?(?:continue|cookies?))?$|\bcookies?\b|\bconsent\b|^(?:قبول|رفض|موافق|السماح|منع)(?: الكل)?(?: (?:ملفات تعريف الارتباط|الكوكيز))?$|ملفات تعريف الارتباط|(?:ال)?كوكيز/iu;
+const CONSENT_PAGE = /\b(?:cookies?|consent)\b|ملفات تعريف الارتباط|(?:ال)?كوكيز/iu;
+const CONSENT_WORDS = /(?<![\p{L}\p{N}_])(?:accept|agree|allow|reject|decline|deny|refuse|all|cookies?|consent|and|continue|manage|preferences|necessary|only|essential|i|ok|okay|got|it|optional|non|settings|قبول|رفض|موافق|السماح|منع|الكل|ملفات|تعريف|الارتباط|الكوكيز|كوكيز)(?![\p{L}\p{N}_])/giu;
 /** A cookie or consent banner button: dismissing it changes nothing in the world, so it does not need the owner's OK. */
 function isConsentButton(e: SnapshotElement, snapshot: PageSnapshot): boolean {
   const name = e.name.trim();

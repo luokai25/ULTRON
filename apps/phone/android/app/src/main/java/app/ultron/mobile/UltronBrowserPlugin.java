@@ -22,6 +22,8 @@ import com.getcapacitor.annotation.CapacitorPlugin;
  *   panelMove({ rect }) / panelHide()  moves it / closes the page completely
  *   panelNavigate({ url })             sends the panel's page to an ordinary public https address
  *   panelHistory({ action })           "back", "forward" or "reload" in the panel's page
+ *   panelTap({ x, y, viewW, viewH })   a real touch on the panel's page at that spot (the page's own pixels)
+ *   panelType({ text, clear?, enter? }) types into the focused field through the keyboard connection
  *   panelScreenshot({ crop })          takes a picture of the part of the panel the page script measured; resolves { id, mime, size, kind }
  *   captureRead({ id }) / captureDelete({ id })  hands a kept picture to the chat (base64) / forgets it
  *   event fileCaptured { id, mime, size, kind }  the page offered a download and it was a picture (kept in the app's private storage)
@@ -192,6 +194,31 @@ public final class UltronBrowserPlugin extends Plugin {
     @Override
     public void load() {
         UltronBrowserCapture.shared(getContext()).clear();
+    }
+
+    @PluginMethod
+    public void panelTap(PluginCall call) {
+        final double x = call.getData().optDouble("x", Double.NaN);
+        final double y = call.getData().optDouble("y", Double.NaN);
+        final double viewW = call.getData().optDouble("viewW", Double.NaN);
+        final double viewH = call.getData().optDouble("viewH", Double.NaN);
+        getActivity().runOnUiThread(() -> UltronBrowserPanel.tap(x, y, viewW, viewH, error -> {
+            if (error == null) call.resolve(); else call.reject(error);
+        }));
+    }
+
+    @PluginMethod
+    public void panelType(PluginCall call) {
+        final String text = call.getString("text");
+        if (text == null || text.length() > 2000) {
+            call.reject("bad_text");
+            return;
+        }
+        final boolean clear = Boolean.TRUE.equals(call.getBoolean("clear", false));
+        final boolean enter = Boolean.TRUE.equals(call.getBoolean("enter", false));
+        getActivity().runOnUiThread(() -> UltronBrowserPanel.type(text, clear, enter, error -> {
+            if (error == null) call.resolve(); else call.reject(error);
+        }));
     }
 
     @PluginMethod

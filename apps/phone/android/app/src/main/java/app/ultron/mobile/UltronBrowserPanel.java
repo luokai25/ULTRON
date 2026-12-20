@@ -2,7 +2,15 @@ package app.ultron.mobile;
 
 import android.app.Activity;
 import android.graphics.Bitmap;
+import android.content.Context;
 import android.os.Handler;
+import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
 import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.view.View;
@@ -40,6 +48,15 @@ final class UltronBrowserPanel {
     interface CaptureListener {
         void onCapture(UltronBrowserCapture.Meta meta);
     }
+
+    /** Done: null when it worked, otherwise a short error code. */
+    interface InputReply {
+        void done(String error);
+    }
+
+    /** The view must be at least this big (in pixels) for a tap or typing to make sense; a folded-away panel is 1 pixel. */
+    private static final int MIN_INPUT_SIZE = 100;
+    static final int MAX_TYPED = 2000;
 
     interface ShotReply {
         void done(UltronBrowserCapture.Meta meta, String error);
@@ -179,6 +196,80 @@ final class UltronBrowserPanel {
         UltronBrowserPanel panel = current;
         if (panel == null) { reply.done(UltronBrowserAgent.failure("panel_hidden")); return; }
         panel.agent.run(command, reply);
+    }
+
+    /**
+     * A real touch on the browser view, the way a finger does it: a person's tap, not a click made by script. Pages that ignore script
+     * clicks (many modern buttons and editors) react to this. (x, y) is in the page's own pixels; viewW and viewH are the page view's size.
+     */
+    static void tap(double x, double y, double viewW, double viewH, InputReply reply) {
+        final UltronBrowserPanel panel = current;
+        if (panel == null || panel.geckoView == null || panel.session == null) { reply.done("panel_hidden"); return; }
+        final GeckoView view = panel.geckoView;
+        if (view.getWidth() < MIN_INPUT_SIZE || view.getHeight() < MIN_INPUT_SIZE) { reply.done("panel_hidden"); return; }
+        if (!Box.ok(x) || !Box.ok(y) || !Box.ok(viewW) || !Box.ok(viewH) || viewW < MIN_INPUT_SIZE || viewH < MIN_INPUT_SIZE || x > viewW || y > viewH) { reply.done("bad_position"); return; }
+        final float px = (float) (x * view.getWidth() / viewW);
+        final float py = (float) (y * view.getHeight() / viewH);
+        view.requestFocus();
+        final long downTime = SystemClock.uptimeMillis();
+        MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0);
+        down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        view.dispatchTouchEvent(down);
+        down.recycle();
+        panel.mainHandler.postDelayed(() -> {
+            MotionEvent up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, px, py, 0);
+            up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            view.dispatchTouchEvent(up);
+            up.recycle();
+            panel.mainHandler.postDelayed(() -> reply.done(null), 80);
+        }, 70);
+    }
+
+    /**
+     * Types into the field that has focus through the keyboard connection, like a person typing (so a rich editor sees real input, not
+     * text slipped in by script). `clear` first selects all and deletes; `enter` presses Enter at the end. The keyboard is put away after.
+     */
+    static void type(String raw, boolean clear, boolean enter, InputReply reply) {
+        final UltronBrowserPanel panel = current;
+        if (panel == null || panel.geckoView == null || panel.session == null) { reply.done("panel_hidden"); return; }
+        final GeckoView view = panel.geckoView;
+        if (view.getWidth() < MIN_INPUT_SIZE || view.getHeight() < MIN_INPUT_SIZE) { reply.done("panel_hidden"); return; }
+        if (raw == null || raw.length() > MAX_TYPED) { reply.done("bad_text"); return; }
+        final String text = raw.replaceAll("[\\p{Cntrl}]", " ");
+        view.requestFocus();
+        final InputConnection ic = view.onCreateInputConnection(new EditorInfo());
+        if (ic == null) { reply.done("no_input"); return; }
+        if (clear) {
+            pressKey(view, KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON);
+            pressKey(view, KeyEvent.KEYCODE_DEL, 0);
+        }
+        typeFrom(panel, view, ic, text, 0, enter, reply);
+    }
+
+    private static void pressKey(GeckoView view, int code, int meta) {
+        final long t = SystemClock.uptimeMillis();
+        view.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0, meta));
+        view.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_UP, code, 0, meta));
+    }
+
+    /** Types in short pieces with a short pause, so the page keeps up. A piece never ends in the middle of a character. */
+    private static void typeFrom(UltronBrowserPanel panel, GeckoView view, InputConnection ic, String text, int at, boolean enter, InputReply reply) {
+        if (at < text.length()) {
+            int end = Math.min(text.length(), at + 40);
+            if (end < text.length() && Character.isHighSurrogate(text.charAt(end - 1))) end++;
+            final int next = end;
+            ic.commitText(text.substring(at, end), 1);
+            panel.mainHandler.postDelayed(() -> typeFrom(panel, view, ic, text, next, enter, reply), 25);
+            return;
+        }
+        if (enter) pressKey(view, KeyEvent.KEYCODE_ENTER, 0);
+        try {
+            InputMethodManager imm = (InputMethodManager) panel.activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
+        } catch (RuntimeException ignored) {
+            // the keyboard stays up; nothing else depends on it
+        }
+        panel.mainHandler.postDelayed(() -> reply.done(null), 120);
     }
 
     /**

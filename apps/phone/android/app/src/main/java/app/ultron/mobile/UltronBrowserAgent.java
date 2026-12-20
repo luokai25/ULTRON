@@ -29,7 +29,7 @@ final class UltronBrowserAgent {
     static final long AGENT_TIMEOUT_MS = 15000L;
     /** A page that has not finished loading after this long is read anyway (some pages never stop loading). */
     static final long LOADING_GRACE_MS = 12000L;
-    private static final Set<String> COMMANDS = new HashSet<>(Arrays.asList("snapshot", "click", "type", "select", "scroll", "wait", "read", "find", "box"));
+    private static final Set<String> COMMANDS = new HashSet<>(Arrays.asList("snapshot", "click", "type", "select", "scroll", "wait", "read", "find", "box", "where"));
 
     interface Reply {
         void done(JSONObject result);

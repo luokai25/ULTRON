@@ -14,7 +14,8 @@ export type AgentCommand =
   | { cmd: "wait"; text?: string; ms?: number }
   | { cmd: "read"; id?: string; offset?: number }
   | { cmd: "find"; text: string }
-  | { cmd: "box"; id?: string };
+  | { cmd: "box"; id?: string }
+  | { cmd: "where"; id: string };
 
 /** A picture the app kept (a download the page offered, or a screenshot). Read it with captureRead, forget it with captureDelete. */
 export type CapturedFile = { id: string; mime: string; size: number; kind: "download" | "screenshot" };
@@ -39,6 +40,10 @@ export type BrowserNative = {
   panelNavigate(options: { url: string }): Promise<void>;
   panelHistory(options: { action: "back" | "forward" | "reload" }): Promise<void>;
   agent(options: { command: AgentCommand }): Promise<AgentResult>;
+  /** A real touch on the panel's page at (x, y), in the page's own pixels (what the `where` command measured). */
+  panelTap(options: { x: number; y: number; viewW: number; viewH: number }): Promise<void>;
+  /** Types into the focused field through the keyboard connection, like a person. `clear` empties the field first. */
+  panelType(options: { text: string; clear?: boolean; enter?: boolean }): Promise<void>;
   /** Takes a picture of the part of the panel the page script measured; the picture is kept in the app. */
   panelScreenshot(options: { crop: CaptureCrop }): Promise<CapturedFile>;
   captureRead(options: { id: string }): Promise<{ base64: string; mime: string }>;

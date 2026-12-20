@@ -39,6 +39,7 @@ export function flowGoal(prompt: string, original: string): string {
 
 const GUIDANCE = [
   "You are making a picture with Google Flow, Google's AI studio, in the owner's signed-in Google account. Flow only: do not use any other picture website.",
+  "0. The page may be in the owner's language (for example Arabic). Read the labels by their meaning.",
   "1. Start with goto https://labs.google/fx/tools/flow . If you meet a sign-in page, a request to accept terms, or a screen that needs the owner (an age check, a code), use ask_owner: the owner does that himself in the browser panel. On a landing page press its button to open Flow (for example Try, Get started or Flow). Dismiss cookie banners.",
   "2. Open a project or start a new one (New project). Read the page after each step: the layout changes between versions, so go by what the page says, not by memory.",
   "3. Make sure the mode is Image, not Video (Flow can make both; the owner asked for a picture, so do not make a video). Near the prompt box there are settings for the mode, the shape (aspect ratio), the number of results and the model. Change a setting only if the owner asked for it.",
@@ -52,7 +53,11 @@ const GUIDANCE = [
 export type FlowSkill = { name: string; guidance: string; extraRisky: RegExp; approvalNote: string };
 
 /** Words on a Flow button that spend the owner's limit or credits. Download, Open and New project are free. */
-const SPENDS = /\b(create|generate|extend|animate|upgrade|buy|credits?)\b/i;
+const SPENDS = new RegExp([
+  "(?<![\\p{L}\\p{N}_])(?:create|generate|extend|animate|upgrade|buy|credits?)(?![\\p{L}\\p{N}_])",
+  "(?<![\\p{L}\\p{N}_])(?:ال|لل|ب|و|ل)?(?:إنشاء|انشاء|توليد|تمديد|تحريك|ترقية|شراء|رصيد|اعتمادات)(?![\\p{L}\\p{N}_])",
+  "(?<![\\p{L}\\p{N}_])(?:créer|générer|prolonger|animer|crear|generar|erstellen|generieren|criar|gerar)(?![\\p{L}\\p{N}_])",
+].join("|"), "iu");
 
 export function flowSkill(prompt: string): FlowSkill {
   return { name: "Google Flow", guidance: GUIDANCE, extraRisky: SPENDS, approvalNote: `Making a picture in Google Flow: “${clip(prompt, 90)}”. This uses part of your Flow limit or credits.` };

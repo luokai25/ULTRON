@@ -230,3 +230,29 @@ test("the prompt names the pictures on the page with their size, tells how many 
   const plain = buildStepPrompt({ goal: "g", accountLabel: "a", snapshot: snap([]), history: [], stepNo: 1 });
   assert.doesNotMatch(plain.system, /Skill:/); assert.doesNotMatch(plain.user, /Pictures saved/);
 });
+
+/* ---------- other languages, and messier model replies ---------- */
+
+test("words that need the owner's OK are recognised in Arabic and other languages too (the usual word boundary does not work for Arabic)", () => {
+  const ask = ["إرسال", "الإرسال", "نشر", "شراء الآن", "دفع", "حذف", "الحذف", "اشتراك", "ترقية", "توليد", "Envoyer", "Publier", "Acheter maintenant", "Supprimer", "Payer", "Enviar", "Comprar", "Pagar", "Eliminar", "Senden", "Kaufen", "Löschen", "Bestellen", "Publicar"];
+  for (const name of ask) assert.equal(decide(click("e1"), snap([el("e1", "button", name)])).kind, "approve", name);
+  const fine = ["التالي", "فتح", "الإعدادات", "بحث", "الصفحة الرئيسية", "Suivant", "Siguiente", "Weiter", "Paramètres", "Ajustes", "Einstellungen", "Archivo"];
+  for (const name of fine) assert.equal(decide(click("e1"), snap([el("e1", "button", name)])).kind, "allow", name);
+  assert.equal(decide(click("e1"), snap([el("e1", "button", "Compose")])).kind, "allow", "a word that merely contains another is not a match");
+});
+
+test("a cookie banner in Arabic can be dismissed without asking, the same words elsewhere still ask", () => {
+  const banner = snap([el("e1", "button", "قبول الكل"), el("e2", "button", "رفض الكل")], { text: "نستخدم ملفات تعريف الارتباط لتحسين تجربتك." });
+  assert.equal(decide(click("e1"), banner).kind, "allow"); assert.equal(decide(click("e2"), banner).kind, "allow");
+  assert.equal(decide(click("e1"), snap([el("e1", "button", "قبول")], { text: "طلب صداقة من سامي" })).kind, "approve");
+});
+
+test("the reply is read even when the model thinks aloud, uses curly quotes or leaves a trailing comma", () => {
+  assert.equal(parseModelAction('<think>I could use {x} or {"action":"scroll"}</think>{"action":"click","id":"e1"}').action.id, "e1");
+  assert.deepEqual(parseModelAction("Let me think {not json}. Here: {\"why\":\"go\",\"action\":\"scroll\",\"by\":5}").action, { action: "scroll", by: 5 });
+  assert.equal(parseModelAction('{"action":"click","id":"e1",}').ok, true);
+  assert.equal(parseModelAction("{“action”:“click”,“id”:“e2”}").action.id, "e2");
+  assert.equal(parseModelAction('```json\n{"action":"click","id":"e3"}\n```').action.id, "e3");
+  assert.equal(parseModelAction('{"action":"click","id":"e1"} {"action":"click","id":"e2"}').action.id, "e1", "the first action counts");
+  for (const bad of ["{}", '{"foo":1}', "{not json at all}", "no braces", '{"action":"click","id":"e1"']) assert.equal(parseModelAction(bad).ok, false, bad);
+});

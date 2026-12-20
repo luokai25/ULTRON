@@ -113,7 +113,7 @@ test("the web layer and the native plugin agree on the plugin name and the metho
   }
 });
 
-const COMMANDS = ["box", "click", "find", "read", "scroll", "select", "snapshot", "type", "wait"];
+const COMMANDS = ["box", "click", "find", "read", "scroll", "select", "snapshot", "type", "wait", "where"];
 
 test("only the extension built into the app is installed, from the app's own files, and nothing else", () => {
   const a = code(agent);
@@ -186,7 +186,7 @@ test("page contents are never written to the log, and only the address (no query
 
 test("the web layer and the plugin agree on the panel and agent methods; only the app's own screen can call them", () => {
   const ts = read("src/browser/browser-native.ts");
-  for (const method of ["panelShow", "panelMove", "panelHide", "panelNavigate", "panelHistory", "panelScreenshot", "captureRead", "captureDelete", "agent"]) {
+  for (const method of ["panelShow", "panelMove", "panelHide", "panelNavigate", "panelHistory", "panelScreenshot", "panelTap", "panelType", "captureRead", "captureDelete", "agent"]) {
     assert.match(ts, new RegExp(`${method}\\(`), `${method} is declared for the web layer`);
     assert.match(plugin, new RegExp(`@PluginMethod\\s+public void ${method}\\(PluginCall call\\)`), `${method} exists in the plugin`);
   }
@@ -256,4 +256,32 @@ test("a screenshot of the panel is cropped to what the page script measured, and
   assert.match(p, /capturePixels\(\)/); assert.match(p, /Bitmap\.createBitmap\(/); assert.match(p, /Bitmap\.CompressFormat\.PNG/);
   assert.match(p, /viewW/); assert.match(p, /Math\.max\(0,/); assert.match(p, /Math\.min\(/);
   assert.match(p, /panel_hidden/); assert.match(p, /too_small/);
+});
+
+test("a tap is a real touch on the browser view, only when it is on screen, and only inside the page", () => {
+  const p = code(panel);
+  assert.match(p, /static void tap\(double x, double y, double viewW, double viewH, InputReply reply\)/);
+  assert.match(p, /dispatchTouchEvent\(/); assert.match(p, /MotionEvent\.obtain\(/); assert.match(p, /ACTION_DOWN/); assert.match(p, /ACTION_UP/);
+  assert.match(p, /MIN_INPUT_SIZE\s*=\s*100/); assert.match(p, /getWidth\(\) < MIN_INPUT_SIZE/); assert.match(p, /panel_hidden/);
+  assert.match(p, /x > viewW \|\| y > viewH/); assert.match(p, /bad_position/);
+  assert.match(p, /x \* view\.getWidth\(\) \/ viewW/, "the page's pixels are scaled to the view's pixels");
+});
+
+test("typing goes through the keyboard connection like a person typing: limited length, no control characters, keyboard put away after", () => {
+  const p = code(panel);
+  assert.match(p, /static void type\(String raw, boolean clear, boolean enter, InputReply reply\)/);
+  assert.match(p, /onCreateInputConnection\(new EditorInfo\(\)\)/); assert.match(p, /commitText\(/);
+  assert.match(p, /MAX_TYPED\s*=\s*2000/); assert.match(p, /raw\.length\(\) > MAX_TYPED/);
+  assert.match(p, /replaceAll\("\[\\\\p\{Cntrl\}\]", " "\)/, "control characters (including new lines) become spaces");
+  assert.match(p, /KEYCODE_A/); assert.match(p, /META_CTRL_ON/); assert.match(p, /KEYCODE_DEL/); assert.match(p, /KEYCODE_ENTER/);
+  assert.match(p, /hideSoftInputFromWindow\(/);
+  assert.match(p, /isHighSurrogate\(/, "an emoji or rare letter is never cut in half");
+  assert.match(p, /getWidth\(\) < MIN_INPUT_SIZE/);
+});
+
+test("the plugin passes taps and typing on only from the app's own screen, with its own checks first", () => {
+  const pl = code(plugin);
+  assert.match(pl, /public void panelTap\(PluginCall call\)/); assert.match(pl, /public void panelType\(PluginCall call\)/);
+  assert.match(pl, /text\.length\(\) > 2000/); assert.match(pl, /UltronBrowserPanel\.tap\(/); assert.match(pl, /UltronBrowserPanel\.type\(/);
+  assert.match(pl, /runOnUiThread/);
 });
