@@ -37,7 +37,7 @@ test("the task given to the browser agent carries the description and the owner'
 test("the skill knows where Flow is, how to work in it, and when to hand over to the owner", () => {
   assert.equal(f.FLOW_START_URL, "https://labs.google/fx/tools/flow");
   const g = f.flowSkill("a red fox").guidance;
-  for (const needle of ["labs.google/fx/tools/flow", "Image", "ask_owner", "Download", "save_image", "wait"]) assert.match(g, new RegExp(needle), needle);
+  for (const needle of ["labs.google/fx/tools/flow", "Image", "ask_owner", "Download", "save_image", "wait", "disabled", "choose a model|model must be chosen"]) assert.match(g, new RegExp(needle), needle);
   assert.match(g, /never.*password|password.*never/i);
   assert.match(g, /not.*(video)/i);
 });

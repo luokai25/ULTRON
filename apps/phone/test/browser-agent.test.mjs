@@ -10,20 +10,21 @@ const reply = (o) => JSON.stringify(o);
 const never = () => new Promise(() => {});
 const within = async (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`${what} did not return within ${ms} ms`)), ms))]);
 
-function setup({ elements = [el("e1", "link", "Docs"), el("e2", "textbox", "Name"), el("e3", "button", "Send")], text = "Welcome", handler, replies = [], approve, waitForOwner, limits = {}, askImpl, navFails = false, searchEngine, capture, skill } = {}) {
+function setup({ elements = [el("e1", "link", "Docs"), el("e2", "textbox", "Name"), el("e3", "button", "Send")], text = "Welcome", handler, replies = [], approve, waitForOwner, limits = {}, askImpl, navFails = false, searchEngine, capture, skill, human } = {}) {
   const page = { url: "https://example.test/", title: "Example", elements, text };
-  const calls = []; const prompts = []; const approvals = []; const navs = []; const history = [];
+  const calls = []; const prompts = []; const approvals = []; const navs = []; const history = []; const taps = []; const typed = []; const order = [];
   const queue = [...replies];
   const controller = new AbortController();
   const log = new ActivityLog();
   const deps = {
-    native: { panelNavigate: async (o) => { navs.push(o.url); if (navFails) throw new Error("no"); }, panelHistory: async (o) => { history.push(o.action); }, agent: async ({ command }) => { calls.push(command); if (command.cmd === "snapshot") return { ok: true, source: "page", ...structuredClone(page) }; return handler ? handler(command, page) : { ok: true }; } },
+    native: { ...(human ? { panelTap: async (o) => { order.push("tap"); taps.push(o); if (human.tapFails) throw new Error("no"); }, panelType: async (o) => { order.push("type"); typed.push(o); if (human.typeFails) throw new Error("no"); } } : {}), panelNavigate: async (o) => { navs.push(o.url); if (navFails) throw new Error("no"); }, panelHistory: async (o) => { history.push(o.action); }, agent: async ({ command }) => { calls.push(command); if (command.cmd === "snapshot") return { ok: true, source: "page", ...structuredClone(page) }; if (human && command.cmd === "where") return human.where ?? { ok: true, source: "page", x: 100, y: 200, width: 80, height: 40, viewW: 400, viewH: 800 }; if (human && command.cmd === "read" && human.readBack) return human.readBack(command); return handler ? handler(command, page) : { ok: true }; } },
+    ...(human ? { input: { prepare: async () => { order.push("prepare"); } } } : {}),
     ask: askImpl ?? (async (prompt) => { prompts.push(prompt); const next = queue.shift(); return typeof next === "function" ? next(prompt, page) : next ?? reply({ action: "done", summary: "nothing left" }); }),
     approve: approve ?? (async (req) => { approvals.push(req); return true; }),
     waitForOwner: waitForOwner ?? (async () => "continue"),
     log, account: { id: "abcd1234", label: "Work Google" }, signal: controller.signal, sleep: async () => {}, limits, ...(searchEngine ? { searchEngine } : {}), ...(capture ? { capture } : {}), ...(skill ? { skill } : {}),
   };
-  return { page, calls, prompts, approvals, navs, history, controller, log, deps };
+  return { page, calls, prompts, approvals, navs, history, taps, typed, order, controller, log, deps };
 }
 const acts = (calls) => calls.filter((c) => c.cmd !== "snapshot");
 
@@ -367,4 +368,83 @@ test("a skill adds its guidance to the model's instructions and its own words th
   const plain = setup({ elements: [el("e1", "button", "Create")], replies: [reply({ action: "click", id: "e1" }), reply({ action: "done", summary: "ok" })] });
   await runBrowserAgent("x", plain.deps);
   assert.equal(plain.approvals.length, 0);
+});
+
+/* ---------- real taps and real typing ---------- */
+
+test("a click is a real tap at the middle of the control, after the view is brought on screen, and no script click is sent", async () => {
+  const t = setup({ human: {}, replies: [reply({ action: "click", id: "e1" }), reply({ action: "done", summary: "ok" })] });
+  const r = await runBrowserAgent("Open docs", t.deps);
+  assert.equal(r.status, "done");
+  assert.deepEqual(t.taps, [{ x: 140, y: 220, viewW: 400, viewH: 800 }]);
+  assert.deepEqual(t.order.slice(0, 2), ["prepare", "tap"]);
+  assert.deepEqual(t.calls.filter((c) => c.cmd === "click"), []);
+  assert.match(t.prompts[1].user, /clicked e1 .* → ok/);
+});
+
+test("if the control cannot be located or the tap fails, the script click is used instead", async () => {
+  const noWhere = setup({ human: { where: { ok: false, error: "not_visible" } }, replies: [reply({ action: "click", id: "e1" }), reply({ action: "done", summary: "ok" })] });
+  await runBrowserAgent("Open docs", noWhere.deps);
+  assert.deepEqual(noWhere.taps, []); assert.deepEqual(noWhere.calls.filter((c) => c.cmd === "click"), [{ cmd: "click", id: "e1" }]);
+  const tapFails = setup({ human: { tapFails: true }, replies: [reply({ action: "click", id: "e1" }), reply({ action: "done", summary: "ok" })] });
+  await runBrowserAgent("Open docs", tapFails.deps);
+  assert.deepEqual(tapFails.calls.filter((c) => c.cmd === "click"), [{ cmd: "click", id: "e1" }]);
+});
+
+test("typing taps the field first, types for real, and checks that the page took the text", async () => {
+  const t = setup({ human: { readBack: () => ({ ok: true, text: "A red fox in the snow" }) }, elements: [el("e2", "textbox", "Prompt")], replies: [reply({ action: "type", id: "e2", text: "a red fox in the snow" }), reply({ action: "done", summary: "ok" })] });
+  await runBrowserAgent("Type it", t.deps);
+  assert.deepEqual(t.order.filter((o) => o !== "prepare"), ["tap", "type"]);
+  assert.deepEqual(t.typed, [{ text: "a red fox in the snow", clear: true, enter: false }]);
+  assert.deepEqual(t.calls.filter((c) => c.cmd === "type"), [], "the page accepted it, so no script typing");
+});
+
+test("if the page did not take the typed text (an editor that ignores it), the script way is tried as well", async () => {
+  const t = setup({ human: { readBack: () => ({ ok: true, text: "" }) }, elements: [el("e2", "textbox", "Prompt")], replies: [reply({ action: "type", id: "e2", text: "a red fox" }), reply({ action: "done", summary: "ok" })] });
+  await runBrowserAgent("Type it", t.deps);
+  assert.deepEqual(t.calls.filter((c) => c.cmd === "type"), [{ cmd: "type", id: "e2", text: "a red fox" }]);
+});
+
+test("typing with Enter presses Enter for real and does not check the field afterwards (it has been sent)", async () => {
+  const t = setup({ human: {}, elements: [el("e2", "textbox", "Search")], replies: [reply({ action: "type", id: "e2", text: "cats", submit: true }), reply({ action: "done", summary: "ok" })] });
+  await runBrowserAgent("Search", t.deps);
+  assert.deepEqual(t.typed, [{ text: "cats", clear: true, enter: true }]);
+  assert.deepEqual(t.calls.filter((c) => c.cmd === "read" || c.cmd === "type"), []);
+});
+
+test("the safety rules come first: nothing is tapped or typed for a protected field, or for a risky click the owner declined", async () => {
+  const prot = setup({ human: {}, elements: [el("e2", "textbox", "Password", ["protected"])], replies: [reply({ action: "type", id: "e2", text: "hunter2" }), reply({ action: "done", summary: "x" })] });
+  await runBrowserAgent("Sign in", prot.deps);
+  assert.deepEqual(prot.taps, []); assert.deepEqual(prot.typed, []);
+  const declined = setup({ human: {}, approve: async () => false, replies: [reply({ action: "click", id: "e3" }), reply({ action: "done", summary: "x" })] });
+  await runBrowserAgent("Send", declined.deps);
+  assert.deepEqual(declined.taps, []);
+});
+
+test("a risky click that the owner approves is tapped for real", async () => {
+  const t = setup({ human: {}, replies: [reply({ action: "click", id: "e3" }), reply({ action: "done", summary: "x" })] });
+  await runBrowserAgent("Send", t.deps);
+  assert.equal(t.approvals.length, 1); assert.equal(t.taps.length, 1);
+});
+
+test("Stop in the middle of real typing ends the run at once", async () => {
+  const t = setup({ human: {}, elements: [el("e2", "textbox", "Prompt")], replies: [reply({ action: "type", id: "e2", text: "x" })] });
+  t.deps.native.panelType = () => new Promise(() => {});
+  const run = runBrowserAgent("Type", t.deps);
+  setTimeout(() => t.controller.abort(), 30);
+  const r = await within(run, 500, "run");
+  assert.equal(r.status, "stopped");
+});
+
+test("a Download click that was tapped for real still waits for the file", async () => {
+  const cap = fakeCapture({ arrives: true });
+  const t = setup({ human: {}, capture: cap, elements: [el("e1", "button", "Download")], replies: [reply({ action: "click", id: "e1" }), reply({ action: "done", summary: "ok" })] });
+  await runBrowserAgent("Download", t.deps);
+  assert.equal(t.taps.length, 1); assert.match(t.prompts[1].user, /a file was saved/i);
+});
+
+test("after a reply that was not a usable action, the model is reminded of the exact shape to use", async () => {
+  const t = setup({ replies: ["I will click the button now", reply({ action: "done", summary: "ok" })] });
+  await runBrowserAgent("Do it", t.deps);
+  assert.match(t.prompts[1].user, /ONE JSON object/); assert.match(t.prompts[1].user, /"action":"click"/);
 });

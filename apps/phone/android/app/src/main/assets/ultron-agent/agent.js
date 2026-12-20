@@ -173,6 +173,8 @@
         if (el.checked === true || attr(el, "aria-checked") === "true") state.push("checked");
         if (el.hasAttribute && el.hasAttribute("required")) state.push("required");
         var item = { id: idFor(el), role: roleOf(el), name: nameOf(el), state: state };
+        var box0 = rectOf(el), vh0 = win.innerHeight, vw0 = win.innerWidth;
+        if (box0 && typeof vh0 === "number" && typeof vw0 === "number" && vh0 > 0) item.inView = box0.width > 0 && box0.height > 0 && box0.bottom > 0 && box0.top < vh0 && box0.right > 0 && box0.left < vw0;
         if (tag(el) === "A") { var dest = linkTarget(el); if (dest) item.href = dest; }
         if (tag(el) === "INPUT") { var it = attr(el, "type").toLowerCase(); if (it && it !== "text") item.inputType = it; }
         if ((tag(el) === "INPUT" || tag(el) === "TEXTAREA") && attr(el, "placeholder")) item.placeholder = clip(attr(el, "placeholder"), 60);

@@ -256,3 +256,19 @@ test("the reply is read even when the model thinks aloud, uses curly quotes or l
   assert.equal(parseModelAction('{"action":"click","id":"e1"} {"action":"click","id":"e2"}').action.id, "e1", "the first action counts");
   for (const bad of ["{}", '{"foo":1}', "{not json at all}", "no braces", '{"action":"click","id":"e1"']) assert.equal(parseModelAction(bad).ok, false, bad);
 });
+
+test("the prompt lists what is on screen first and keeps the list short, saying how much is left out", () => {
+  const far = Array.from({ length: 150 }, (_, i) => el(`e${i + 1}`, "button", `Far ${i + 1}`, [], { inView: false }));
+  const near = Array.from({ length: 20 }, (_, i) => el(`e${i + 200}`, "button", `Near ${i + 1}`, [], { inView: true }));
+  const p = buildStepPrompt({ goal: "g", accountLabel: "a", snapshot: snap([...far, ...near]), history: [], stepNo: 1 });
+  const lines = p.user.split("\n").filter((l) => /^e\d+ button/.test(l));
+  assert.ok(lines.length <= 120, String(lines.length));
+  assert.match(lines[0], /Near 1/); assert.match(lines[19], /Near 20/);
+  assert.match(lines[20], /Far 1.*off screen/);
+  assert.match(p.user, /\d+ more controls are not listed/);
+});
+
+test("a refusal because a control is disabled says what usually fixes it", () => {
+  const d = decide(click("e1"), snap([el("e1", "button", "Next", ["disabled"])]));
+  assert.equal(d.kind, "refuse"); assert.match(d.reason, /disabled/i); assert.match(d.reason, /required|choose|fill|first/i);
+});

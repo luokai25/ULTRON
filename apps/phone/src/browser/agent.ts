@@ -28,7 +28,12 @@ export type AgentDeps = {
     agent(options: { command: AgentCommand }): Promise<AgentResult>;
     panelNavigate(options: { url: string }): Promise<void>;
     panelHistory(options: { action: "back" | "forward" | "reload" }): Promise<void>;
+    /** Real touch and real typing, like a person. When these are missing (or fail) the page script does the click or the typing. */
+    panelTap?(options: { x: number; y: number; viewW: number; viewH: number }): Promise<void>;
+    panelType?(options: { text: string; clear?: boolean; enter?: boolean }): Promise<void>;
   };
+  /** Brings the browser view on screen and settles it, so a tap lands where it was measured. */
+  input?: { prepare(): Promise<void> };
   /** The model call. Must stop when the signal is aborted. */
   ask(prompt: { system: string; user: string }, signal: AbortSignal): Promise<string>;
   /** Shows the owner what is about to happen. Resolves true only when the OWNER says yes. Must close when the signal is aborted. */
@@ -112,6 +117,7 @@ function toSnapshot(r: AgentResult): PageSnapshot {
       if (!state.includes("protected") && typeof e.value === "string" && e.value) item.value = clip(e.value, 80);
       if (typeof e.href === "string" && e.href) item.href = clip(e.href, 90);
       if (typeof e.size === "string" && e.size) item.size = clip(e.size, 12);
+      if (typeof e.inView === "boolean") item.inView = e.inView;
       if (typeof e.inputType === "string" && e.inputType) item.inputType = clip(e.inputType, 20);
       if (typeof e.placeholder === "string" && e.placeholder) item.placeholder = clip(e.placeholder, 60);
       if (Array.isArray(e.options)) item.options = e.options.filter((o): o is string => typeof o === "string").slice(0, 15).map((o) => clip(o, 40));
@@ -183,6 +189,36 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
     return { ok: false, result: end("failed", "The page never became ready, so I stopped.") };
   }
 
+  const canHuman = (): boolean => !!deps.input && typeof deps.native.panelTap === "function" && typeof deps.native.panelType === "function";
+  const normal = (t: string): string => t.replace(/\s+/g, " ").trim().toLowerCase();
+
+  /** A real touch at the middle of the control. False means it could not be done and nothing was touched. */
+  async function humanTap(id: string): Promise<boolean> {
+    try {
+      await deps.input!.prepare();
+      const w = await deps.native.agent({ command: { cmd: "where", id } });
+      if (!w.ok) return false;
+      const x = Number(w.x); const y = Number(w.y); const width = Number(w.width); const height = Number(w.height);
+      if (![x, y, width, height, Number(w.viewW), Number(w.viewH)].every(Number.isFinite)) return false;
+      await deps.native.panelTap!({ x: x + width / 2, y: y + height / 2, viewW: Number(w.viewW), viewH: Number(w.viewH) });
+      return true;
+    } catch { return false; }
+  }
+
+  /** Types for real, then reads the field back. Null means "use the page script instead" (nothing was sent with Enter). */
+  async function humanType(id: string, text: string, submit: boolean): Promise<AgentResult | null> {
+    if (!(await humanTap(id))) return null;
+    await sleep(250);
+    try { await deps.native.panelType!({ text, clear: true, enter: submit }); } catch { return null; }
+    if (submit) return { ok: true };
+    await sleep(200);
+    try {
+      const back = await deps.native.agent({ command: { cmd: "read", id } });
+      const got = back.ok && typeof back.text === "string" ? normal(back.text) : "";
+      return got.includes(normal(text).slice(0, 30)) ? { ok: true } : null;
+    } catch { return null; }
+  }
+
   /** Measures the picture on screen and keeps a screenshot of exactly that part of the panel. */
   async function saveImage(id: string | undefined): Promise<AgentResult> {
     const cap = deps.capture;
@@ -225,7 +261,7 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
     const parsed = parseModelAction(text);
     if (!parsed.ok) {
       log.finish(thought, { status: "error", title: "That reply was not a usable action", detail: parsed.error });
-      history.push(`step ${n}: your reply was not a valid action (${parsed.error})`);
+      history.push(`step ${n}: your reply was not a valid action (${parsed.error}). Reply with ONE JSON object and nothing else, for example {"why":"open it","action":"click","id":"e3"}`);
       if (++invalid >= MAX_INVALID) return end("failed", "The model kept giving replies I could not use, so I stopped.");
       continue;
     }
@@ -294,6 +330,8 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
     let result: AgentResult;
     try {
       const work: Promise<AgentResult> = action.action === "save_image" ? saveImage(action.id)
+        : action.action === "click" && canHuman() ? (async (): Promise<AgentResult> => ((await humanTap(action.id)) ? { ok: true } : deps.native.agent({ command: command! })))()
+        : action.action === "type" && canHuman() ? (async (): Promise<AgentResult> => (await humanType(action.id, action.text, action.submit === true)) ?? deps.native.agent({ command: command! }))()
         : nav
         ? (nav.kind === "goto" ? deps.native.panelNavigate({ url: nav.url }) : deps.native.panelHistory({ action: nav.action })).then((): AgentResult => ({ ok: true }), (): AgentResult => ({ ok: false, error: "nav_failed" }))
         : deps.native.agent({ command: command! });

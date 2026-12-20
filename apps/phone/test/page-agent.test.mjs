@@ -363,3 +363,14 @@ test("where reports only the part that is on screen, and refuses what cannot be 
   assert.equal((await p.agent.handle({ cmd: "where", id: id("Gone") })).error, "not_visible");
   assert.equal((await p.agent.handle({ cmd: "where", id: id("Tiny") })).error, "not_visible");
 });
+
+test("each control says whether it is on screen right now, so far-away ones can be put last", async () => {
+  const p = page(`<button id="a">Near</button><button id="b">Far</button><button id="c">NoBox</button>`);
+  p.window.innerWidth = 400; p.window.innerHeight = 800;
+  p.document.getElementById("a").getBoundingClientRect = rectOf(10, 100, 80, 40);
+  p.document.getElementById("b").getBoundingClientRect = rectOf(10, 2000, 80, 40);
+  const s = await p.snap();
+  assert.equal(p.find(s, (e) => e.name === "Near").inView, true);
+  assert.equal(p.find(s, (e) => e.name === "Far").inView, false);
+  assert.equal(p.find(s, (e) => e.name === "NoBox").inView, false, "a control with no size on screen is not in view");
+});

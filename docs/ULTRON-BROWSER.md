@@ -49,7 +49,7 @@ fields show their kind, placeholder and options, and the scroll position tells i
 steps (prices, names, links), compares sources, dismisses cookie banners on its own, and gives a longer final answer with its sources.
 At most 60 steps per task and one task at a time; if it repeats the same action without effect it is told so, and then stops.
 
-**It asks you first** (Approve / Decline in the card) before anything that sends, posts, buys, pays, subscribes, deletes, accepts or
+**It asks you first** (Approve / Decline in the card), in English and also in Arabic, French, Spanish, German and Portuguese, before anything that sends, posts, buys, pays, subscribes, deletes, accepts or
 authorizes something, spends credits (for example *Generate*), submits a form with Enter (except in a search box), presses a button
 with no name, or opens a different site with a lot of extra data in the address (a way to smuggle information out). The question is
 written by the app from what is on the page, never by the model, and the model cannot approve for itself. If the page changes while you
@@ -58,6 +58,11 @@ are reading the question, the action is not run.
 **Where it can go.** Ordinary public `https://` sites only. Never `http`, other schemes, addresses with a user name in them, or anything
 on the phone's own network (localhost, 10.x, 192.168.x, 169.254.x, printers, routers, `.local` names, IP addresses in any spelling). Pages
 that are already open cannot send the panel there either.
+
+**Clicks and typing are real, like a person's.** Ultron taps a control with a real touch on the browser view and types through the phone's
+keyboard connection, then reads the field back to check the page took the text. Many modern pages (rich editors, buttons that ignore
+script clicks) only react to real input, so script clicks and script typing are only a fallback when a real tap or real typing cannot be
+done. The same safety rules apply first: protected fields are never touched, and risky actions still ask you.
 
 **It never sees or types secrets.** Password, one-time-code and card fields (also ones that only look ordinary, by name, label or
 placeholder) appear as "protected" with no value, and typing into or reading them is refused. When a step needs one (signing in, a code,

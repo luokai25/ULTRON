@@ -114,6 +114,7 @@ export function createChatBrowser(d: ChatBrowserDeps): NonNullable<ChatToolsDeps
           ask: (prompt, signal) => d.complete([{ role: "system", content: prompt.system }, { role: "user", content: prompt.user }], 500, signal, "light"),
           approve: (req, signal) => ui.approve(req.summary, signal),
           waitForOwner: (question, signal) => ui.waitForOwner(question, signal),
+          input: { prepare: () => ui.reveal() },
           log: d.log, account: { id: account.id, label: account.label }, signal: stop.signal, searchEngine: engineFor(account.provider),
           ...(isFlow ? { skill: flowSkill(prompt ?? goal), capture: {
             count: () => kept.length,

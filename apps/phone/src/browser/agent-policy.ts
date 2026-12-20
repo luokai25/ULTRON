@@ -18,7 +18,7 @@ const MAX_OFFSET = 80000;
 const MAX_EXTRA_DATA = 120;
 const ID = /^e\d{1,9}$/;
 
-export type SnapshotElement = { id: string; role: string; name: string; state?: string[]; value?: string; href?: string; inputType?: string; placeholder?: string; options?: string[]; size?: string };
+export type SnapshotElement = { id: string; role: string; name: string; state?: string[]; value?: string; href?: string; inputType?: string; placeholder?: string; options?: string[]; size?: string; inView?: boolean };
 export type PageSnapshot = { url: string; title?: string; elements: SnapshotElement[]; text: string; truncated?: boolean; scroll?: { y: number; height: number; view: number } };
 
 export type ModelAction =
@@ -266,7 +266,7 @@ export function decide(action: ModelAction, snapshot: PageSnapshot, options: Dec
     }
     case "click": {
       const e = find(action.id); if (!e) return refuse("That element is not on the page any more; look at the newer snapshot.");
-      if (e.state?.includes("disabled")) return refuse("That control is disabled.");
+      if (e.state?.includes("disabled")) return refuse("That control is disabled: the page is not ready for it. Usually a required field is empty or something must be chosen first (such as a model). Do that first, then try again.");
       if (FIELD_ROLES.has(e.role)) return { kind: "allow" };
       if (isConsentButton(e, snapshot)) return { kind: "allow" };
       if (!e.name.trim() || RISKY.test(e.name) || (options.extraRisky?.test(e.name) ?? false)) return { kind: "approve", summary: `Click ${label(e)} (${e.role || "control"}) on ${host}` };
@@ -311,6 +311,7 @@ const line = (e: SnapshotElement): string => {
   const flags = (e.state ?? []).map((f) => `[${f}]`).join("");
   const protectedField = e.state?.includes("protected");
   const parts = [`${e.id} ${clip(e.role, 20)} "${clip(e.name, 80)}"`];
+  if (e.inView === false) parts.push("(off screen)");
   if (e.size) parts.push(clip(e.size, 12));
   if (e.href) parts.push(`→ ${clip(e.href, 90)}`);
   if (e.inputType) parts.push(`type=${clip(e.inputType, 20)}`);
@@ -320,6 +321,16 @@ const line = (e: SnapshotElement): string => {
   if (flags) parts.push(flags);
   return neutralize(parts.join(" "));
 };
+
+const MAX_LINES = 120;
+/** What is on screen first, then the rest, at most MAX_LINES in all, with a note about what was left out. */
+function listing(elements: readonly SnapshotElement[]): string[] {
+  if (!elements.length) return ["(nothing usable on this page yet)"];
+  const ordered = [...elements.filter((e) => e.inView !== false), ...elements.filter((e) => e.inView === false)];
+  const shown = ordered.slice(0, MAX_LINES).map(line);
+  const left = ordered.length - shown.length;
+  return left > 0 ? [...shown, `(${left} more controls are not listed: scroll, or use find, to reach them)`] : shown;
+}
 
 export type StepSkill = { name: string; guidance: string };
 
@@ -340,7 +351,7 @@ export function buildStepPrompt(input: { goal: string; accountLabel: string; sna
     `Title: ${neutralize(clip(s.title ?? "", 120))}`,
     ...(scroll ? [scroll] : []),
     "Things you can use:",
-    s.elements.length ? s.elements.map(line).join("\n") : "(nothing usable on this page yet)",
+    ...listing(s.elements),
     `Page text${s.truncated ? " (cut short: scroll or read more)" : ""}:`,
     neutralize(clipLines(s.text, 6000)),
     ...(input.readResult ? ["Result of your last read or find:", neutralize(clipLines(input.readResult, 3000))] : []),
