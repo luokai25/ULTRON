@@ -10,7 +10,7 @@ import { detectFastIntent, runFastPath } from "./fast-paths";
 import { asksAboutConnections, connectedAppNames, connectionsStatusContext } from "./awareness";
 import type { BrowserAccess } from "./browser-access";
 import { researchContext, webResearch } from "./web-research";
-import { detectBrowserTask, type IntentAccount } from "../browser/intent";
+import { detectBrowserTask, isContinueRequest, type IntentAccount } from "../browser/intent";
 import { detectFlowImage, flowGoal } from "../browser/flow-skill";
 
 /**
@@ -40,6 +40,10 @@ export type ChatToolsDeps = {
     accounts(): readonly IntentAccount[];
     available(): Promise<{ available: boolean; reason?: string }>;
     run(request: { goal: string; account: IntentAccount; skill?: "flow"; prompt?: string }): Promise<string | { text: string; media?: PhotoMedia[] }>;
+    /** Is there a task that ended before it was done and can be carried on? */
+    canResume?(): boolean;
+    /** Carries that task on from the step where it ended (same page, same history). */
+    resume?(): Promise<string | { text: string; media?: PhotoMedia[] }>;
   };
 };
 
@@ -77,6 +81,15 @@ export async function gatherToolContext(text: string, history: Msg[], deps: Chat
   const out: ToolContext = { context: "", sources: [], usedWeb: false, usedConnectors: false };
   const parts: string[] = [];
   const cap = (): boolean => parts.join("").length > 11000;
+
+  // "continue": carry on the task that was running, from the step where it ended, not from the start.
+  if (deps.browser?.canResume?.() && deps.browser.resume && isContinueRequest(text)) {
+    try {
+      const res = await deps.browser.resume();
+      if (typeof res === "string") out.directAnswer = res; else { out.directAnswer = res.text; if (res.media?.length) out.media = res.media; }
+    } catch (e) { if (e instanceof DOMException && e.name === "AbortError") throw e; out.directAnswer = "I could not carry on: " + (e instanceof Error ? e.message : "unknown error"); }
+    return out;
+  }
 
   // A picture is made with Google Flow in the owner's Google account, and only there: no other service, no fallback.
   const flow = detectFlowImage(text, deps.browser ? deps.browser.accounts() : []);

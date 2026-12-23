@@ -67,3 +67,13 @@ test("saying 'as a guest' or 'without signing in' uses the guest browser even wh
 test("questions, bare links and ordinary searches are not taken over", () => {
   for (const t of ["what is amazon.com?", "tell me about youtube", "https://example.org/docs", "search the web for cats", "is wikipedia.org reliable?", "I opened the door", "write an email to amazon.com support"]) assert.equal(detectBrowserTask(t, [work]).kind, "none", t);
 });
+
+const { isContinueRequest } = await loadSource("browser/intent.ts");
+
+test("a short message that only asks to carry on is a request to continue", () => {
+  for (const t of ["continue", "Continue.", "continue!", "keep going", "carry on", "resume", "go on", "please continue", "try again", "ultron continue", "continue the task", "كمل", "استمر", "تابع", "أكمل", "واصل", "كمّل"]) assert.equal(isContinueRequest(t), true, t);
+});
+
+test("a longer message that happens to contain the word is not", () => {
+  for (const t of ["continue reading the chapter about foxes and summarise it", "I want to continue my diet next week", "write a continuation of this story", "", "hello", "stop", "do not continue"]) assert.equal(isContinueRequest(t), false, t);
+});

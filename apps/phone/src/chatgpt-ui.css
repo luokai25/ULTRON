@@ -692,3 +692,5 @@ progress { width:100%; accent-color:var(--accent); }
 .iv-prev,.iv-next{position:absolute;top:50%;width:44px;height:64px;margin-top:-32px;border-radius:12px;font-size:30px;z-index:2;opacity:.85}
 .iv-prev{left:6px}.iv-next{right:6px}
 .iv-prev:disabled,.iv-next:disabled{opacity:.25}
+.bpanel-count{margin:-4px 0 10px;font-size:13px;color:var(--text-secondary)}
+.bpanel-resume{display:block;margin:2px 14px 12px;min-height:40px;padding:6px 20px;border:1px solid var(--accent);border-radius:999px;background:var(--accent);color:#fff;font:inherit;font-size:14px}

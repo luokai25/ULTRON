@@ -206,3 +206,48 @@ test("reveal brings the browser view back if it was folded away and waits for it
   assert.deepEqual(t.calls.at(-1), ["move", { rect: { x: 10, y: 100, width: 300, height: 260 } }]);
   await t.ui.reveal();   // already visible: nothing breaks
 });
+
+/* ---------- waiting for an AI model, and carrying on ---------- */
+
+test("when no AI model is available the card says so with a countdown, and the owner can try now or stop", async () => {
+  const t = setup({ tickMs: 5 });
+  const a = t.ui.waitForModel("No AI model is available right now. I will carry on from this step.", 3, new AbortController().signal);
+  assert.match(t.host.textContent, /No AI model is available/); assert.match(t.host.textContent, /3\s*s/);
+  assert.equal(await a, "retry", "the countdown ends by itself and tries again");
+  assert.equal(t.host.querySelector(".bpanel-ask"), null);
+  const b = t.ui.waitForModel("x", 100, new AbortController().signal);
+  t.click(".bpanel-yes"); assert.equal(await b, "retry");
+  const c = t.ui.waitForModel("x", 100, new AbortController().signal);
+  t.click(".bpanel-no"); assert.equal(await c, "stop");
+  const ctl = new AbortController(); const d = t.ui.waitForModel("x", 100, ctl.signal); ctl.abort(); assert.equal(await d, "stop");
+  assert.equal(t.host.querySelector(".bpanel-ask"), null);
+});
+
+test("the buttons say what they do", async () => {
+  const t = setup({ tickMs: 1000 });
+  const a = t.ui.waitForModel("x", 100, new AbortController().signal);
+  assert.match(t.host.querySelector(".bpanel-yes").textContent, /Try now/); assert.match(t.host.querySelector(".bpanel-no").textContent, /Stop/);
+  t.click(".bpanel-yes"); await a;
+});
+
+test("a task that did not finish offers Continue, and a finished one does not", async () => {
+  let continued = 0;
+  const t = setup({ onContinue: () => { continued++; } });
+  t.ui.finish("Stopped after 60 steps.", "limit");
+  const btn = t.host.querySelector(".bpanel-resume"); assert.ok(btn); assert.match(btn.textContent, /Continue/);
+  btn.click(); assert.equal(continued, 1);
+  const done = setup({ onContinue: () => {} });
+  done.ui.finish("All done.", "done"); assert.equal(done.host.querySelector(".bpanel-resume"), null);
+  const none = setup(); none.ui.finish("Stopped.", "stopped"); assert.equal(none.host.querySelector(".bpanel-resume"), null, "no Continue without a way to continue");
+});
+
+test("reopen turns a finished card back into a working one", async () => {
+  const t = setup({ onContinue: () => {} });
+  t.ui.finish("Stopped by you.", "stopped");
+  assert.match(t.host.querySelector(".bpanel-stop").textContent, /Close/); assert.equal(t.ui.isClosed(), false);
+  t.ui.reopen();
+  assert.match(t.host.querySelector(".bpanel-stop").textContent, /Stop/); assert.equal(t.host.querySelector(".bpanel-resume"), null);
+  assert.equal(t.host.querySelector(".bpanel-status").textContent, "");
+  t.click(".bpanel-stop"); assert.equal(t.stops(), 1, "Stop stops again, instead of closing");
+  await t.ui.close(); assert.equal(t.ui.isClosed(), true);
+});

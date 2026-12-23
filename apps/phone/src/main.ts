@@ -65,7 +65,7 @@ import { activityStatusFeed } from "./activity/status-feed";
 import { mountBrowserAccounts } from "./browser/accounts-ui";
 import { BrowserAccountsController } from "./browser/controller";
 import { nativeBrowser } from "./browser/browser-native";
-import { createChatBrowser } from "./browser/chat-run";
+import { createBrowserSession, createChatBrowser } from "./browser/chat-run";
 import { createRunner } from "./browser/agent";
 import { buildToolAwareness } from "./connectors/awareness";
 import { askBrowserAccess, browserAccess } from "./connectors/browser-access";
@@ -2762,6 +2762,8 @@ async function submitTurn(raw: string): Promise<void> {
       browser: createChatBrowser({
         accounts: () => browserAccounts.list(), availability: () => browserAccounts.availability(), native: nativeBrowser, complete: toolComplete,
         log: activity, signal: turnController.signal, runner: browserRunner,
+        session: browserSession, modelWait: nextKeyWaitMs,
+        onContinue: () => { if (!busy) void submit("continue"); },
         saveImage: async (blob, info) => {
           const ext = info.mime.includes("png") ? "png" : info.mime.includes("webp") ? "webp" : info.mime.includes("gif") ? "gif" : "jpg";
           const meta = await saveLocalArtifact({ name: `ultron-flow-${Date.now()}.${ext}`, blob, mimeType: info.mime, description: info.prompt, metadata: { source: "google-flow" } });
@@ -4566,6 +4568,24 @@ mountAppsGrid(req<HTMLElement>("#composio-apps-grid"), composioManager, { openUr
 // Accounts the owner signs in to inside Ultron's own browser (one separate space per account). Only the list lives here;
 // sign-in data stays inside the browser engine on the phone.
 const browserRunner = createRunner();
+/** What lasts from one message to the next: the open browser card and the task that can be carried on. */
+const browserSession = createBrowserSession();
+
+/** How long until a key that hit its limit is expected to work again, from the keys' own cooldowns. Null when unknown or when a key is free. */
+async function nextKeyWaitMs(): Promise<number | null> {
+  try {
+    const { providers } = await listUltronCloudKeys();
+    const now = Date.now();
+    let soonest: number | null = null;
+    for (const provider of providers) for (const key of provider.keys) {
+      if (!key.enabled) continue;
+      const until = key.cooldown_until ? Date.parse(key.cooldown_until) : NaN;
+      if (!Number.isFinite(until) || until <= now) return null; // a key is free: no reason to wait for a cooldown
+      soonest = soonest === null ? until - now : Math.min(soonest, until - now);
+    }
+    return soonest;
+  } catch { return null; }
+}
 const browserAccounts = new BrowserAccountsController({
   native: nativeBrowser,
   store: { read: () => readJson<unknown>("ultron.browser.accounts.v1", []), write: (accounts) => writeJson("ultron.browser.accounts.v1", accounts) },

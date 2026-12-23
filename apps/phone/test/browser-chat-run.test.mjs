@@ -5,7 +5,7 @@ import { loadSource } from "./_ts-loader.mjs";
 
 const require = createRequire(import.meta.url);
 const { parseHTML } = require("linkedom");
-const { createChatBrowser } = await loadSource("browser/chat-run.ts");
+const { createChatBrowser, createBrowserSession } = await loadSource("browser/chat-run.ts");
 const { GUEST_ACCOUNT } = await loadSource("browser/intent.ts");
 const { createRunner } = await loadSource("browser/agent.ts");
 const { ActivityLog } = await loadSource("activity/timeline.ts");
@@ -14,11 +14,11 @@ const work = { id: "aaaaaaaa", label: "Work Google", provider: "google", created
 const noUrl = { id: "bbbbbbbb", label: "Home", provider: "google", createdAt: "2026-01-01T00:00:00Z" };
 const other = { id: "cccccccc", label: "Shop", provider: "other", createdAt: "2026-01-01T00:00:00Z" };
 
-function setup({ replies = [JSON.stringify({ action: "done", summary: "Opened it." })], showFails = false, hang = false, delay = 0, elements = [], onClick, withSave = false, shots = [], failRead } = {}) {
-  const { document } = parseHTML("<!doctype html><html><body><div id='host'></div></body></html>");
-  const host = document.getElementById("host");
-  const calls = []; const q = [...replies]; const controller = new AbortController(); const listeners = {}; const saved = [];
-  const native = {
+function setup({ replies = [JSON.stringify({ action: "done", summary: "Opened it." })], showFails = false, hang = false, delay = 0, elements = [], onClick, withSave = false, shots = [], failRead, reuse, session, modelWait, onContinue, limits, completeImpl, tickMs } = {}) {
+  const document = reuse ? reuse.document : parseHTML("<!doctype html><html><body><div id='host'></div></body></html>").document;
+  const host = reuse ? reuse.host : document.getElementById("host");
+  const calls = reuse ? reuse.calls : []; const q = [...replies]; const controller = new AbortController(); const listeners = reuse ? reuse.listeners : {}; const saved = reuse ? reuse.saved : [];
+  const native = reuse ? reuse.native : {
     panelShow: async (o) => { calls.push(["show", o]); if (showFails) throw new Error("no engine"); }, panelMove: async () => {}, panelHide: async () => { calls.push(["hide"]); }, panelNavigate: async (o) => { calls.push(["nav", o.url]); }, panelHistory: async () => {},
     wipe: async (o) => { calls.push(["wipe", o.accountId]); },
     addListener: async (name, fn) => { listeners[name] = fn; return { remove: async () => { delete listeners[name]; } }; },
@@ -29,12 +29,12 @@ function setup({ replies = [JSON.stringify({ action: "done", summary: "Opened it
   };
   const browser = createChatBrowser({
     accounts: () => [work, noUrl, other], availability: async () => ({ available: true }), native,
-    complete: hang ? () => new Promise(() => {}) : async () => { if (delay) await new Promise((r) => setTimeout(r, delay)); return q.shift() ?? JSON.stringify({ action: "done", summary: "x" }); },
+    complete: completeImpl ?? (hang ? () => new Promise(() => {}) : async () => { if (delay) await new Promise((r) => setTimeout(r, delay)); return q.shift() ?? JSON.stringify({ action: "done", summary: "x" }); }),
     log: new ActivityLog(), signal: controller.signal, cardHost: () => host, runner: createRunner(),
-    win: { addEventListener() {}, removeEventListener() {}, requestAnimationFrame: (f) => { f(); return 1; } }, settleMs: 0,
+    win: { addEventListener() {}, removeEventListener() {}, requestAnimationFrame: (f) => { f(); return 1; } }, settleMs: 0, sleep: async () => {}, ...(session ? { session } : {}), ...(modelWait ? { modelWait } : {}), ...(onContinue ? { onContinue } : {}), ...(limits ? { limits } : {}), ...(tickMs ? { tickMs } : {}),
     ...(withSave ? { saveImage: async (blob, info) => { saved.push({ size: blob.size, type: blob.type, ...info }); return { id: `art${saved.length}`, kind: "image", title: info.title, prompt: info.prompt, mime: info.mime, source: "flow" }; } } : {}),
   });
-  return { browser, calls, controller, host, listeners, saved };
+  return { browser, calls, controller, host, listeners, saved, native, document };
 }
 
 test("a link in the request is where the browser opens; the summary is the answer", async () => {
@@ -180,4 +180,99 @@ test("pictures saved before Stop are still shown, and the answer says so", async
   setTimeout(() => t.controller.abort(), 120);
   const r = await run;
   assert.match(r.text, /Stopped/); assert.match(r.text, /saved before/i); assert.equal(r.media.length, 1);
+});
+
+/* ---------- carrying on, and waiting for an AI model ---------- */
+
+const scroll = (n) => R({ action: "scroll", by: n });
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(fn, ms = 1500) { const end = Date.now() + ms; for (;;) { const v = fn(); if (v) return v; if (Date.now() > end) throw new Error("timed out waiting"); await sleepMs(5); } }
+
+test("a task that ran out of steps can be carried on from the next message, on the same page and with the same history", async () => {
+  const session = createBrowserSession();
+  const one = setup({ session, limits: { maxSteps: 2 }, replies: [scroll(1), scroll(2)] });
+  const first = await one.browser.run({ goal: "Look around", account: work });
+  assert.match(typeof first === "string" ? first : first.text, /continue/i);
+  assert.equal(one.browser.canResume(), true);
+
+  const two = setup({ session, reuse: one, replies: [scroll(3), R({ action: "done", summary: "Finished looking." })] });
+  assert.equal(two.browser.canResume(), true, "a new chat message still sees the unfinished task");
+  const prompts = []; 
+  const r = await two.browser.resume();
+  assert.equal(typeof r === "string" ? r : r.text, "Finished looking.");
+  assert.equal(two.calls.filter((c) => c[0] === "show").length, 1, "the page was not opened again");
+  assert.equal(two.host.querySelectorAll(".bpanel").length, 1);
+  assert.equal(two.browser.canResume(), false, "a finished task cannot be carried on");
+  void prompts;
+});
+
+test("stopping by hand also leaves the task ready to carry on", async () => {
+  const session = createBrowserSession();
+  const one = setup({ session, hang: true });
+  const run = one.browser.run({ goal: "Look around", account: work });
+  setTimeout(() => one.controller.abort(), 20);
+  const text = await run; assert.match(typeof text === "string" ? text : text.text, /^Stopped/); assert.match(typeof text === "string" ? text : text.text, /continue/i);
+  assert.equal(one.browser.canResume(), true);
+});
+
+test("nothing to carry on when no task ran, when the card was closed, or while another task is running", async () => {
+  const session = createBrowserSession();
+  const none = setup({ session }); assert.equal(none.browser.canResume(), false);
+  await assert.rejects(() => none.browser.resume(), /no task/i);
+  const one = setup({ session, limits: { maxSteps: 1 }, replies: [scroll(1)] });
+  await one.browser.run({ goal: "Look", account: work }); assert.equal(one.browser.canResume(), true);
+  one.host.querySelector(".bpanel-stop").click(); await sleepMs(5);
+  assert.equal(one.browser.canResume(), false, "closing the card ends the task");
+});
+
+test("when the AI model is unavailable the card counts down, and Try now carries on from the same step", async () => {
+  let calls = 0;
+  const complete = async () => { calls++; if (calls <= 3) throw new Error("No model is ready. Add a free provider key under LLM API KEYS."); return R({ action: "done", summary: "Worked after the wait." }); };
+  const t = setup({ completeImpl: complete, modelWait: async () => 7000 });
+  const run = t.browser.run({ goal: "Look", account: work });
+  const ask = await waitFor(() => { const a = t.host.querySelector(".bpanel-ask"); return a && /No AI model/.test(a.textContent) ? a : null; });
+  assert.match(ask.textContent, /9\s*s/, "the wait follows the keys' cooldown");
+  t.host.querySelector(".bpanel-yes").click();
+  const r = await run;
+  assert.equal(typeof r === "string" ? r : r.text, "Worked after the wait.");
+  assert.equal(t.calls.filter((c) => c[0] === "show").length, 1);
+});
+
+test("Stop during the wait for a model stops the task, which can then be carried on", async () => {
+  const session = createBrowserSession();
+  const t = setup({ session, completeImpl: async () => { throw new Error("rate limit reached (429)"); } });
+  const run = t.browser.run({ goal: "Look", account: work });
+  await waitFor(() => t.host.querySelector(".bpanel-ask .bpanel-no"));
+  t.host.querySelector(".bpanel-ask .bpanel-no").click();
+  const r = await run; assert.match(typeof r === "string" ? r : r.text, /^Stopped/);
+  assert.equal(t.browser.canResume(), true);
+});
+
+test("a task that did not finish offers Continue on its card, which sends 'continue' into the chat", async () => {
+  let continued = 0;
+  const t = setup({ onContinue: () => { continued++; }, limits: { maxSteps: 1 }, replies: [scroll(1)] });
+  await t.browser.run({ goal: "Look", account: work });
+  t.host.querySelector(".bpanel-resume").click();
+  assert.equal(continued, 1);
+});
+
+test("pictures already shown are not shown again when a Flow task is carried on", async () => {
+  const session = createBrowserSession();
+  const one = setup({ session, withSave: true, elements: DL, onClick: fireDownload("aaaaaaaaaaaaaaaa"), limits: { maxSteps: 1 }, replies: [R({ action: "click", id: "e1" })] });
+  const first = await one.browser.run(flowReq());
+  assert.equal(first.media.length, 1);
+  const two = setup({ session, reuse: one, withSave: true, elements: DL, replies: [R({ action: "done", summary: "" })] });
+  const second = await two.browser.resume();
+  const text = typeof second === "string" ? second : second.text;
+  assert.equal(typeof second === "string" || !second.media, true, "nothing new was saved, so no pictures are repeated");
+  assert.match(text, /could not save a picture|nothing to show/i);
+  assert.equal(two.calls.filter((c) => c[0] === "read").length, 1, "the first picture was read once, not again");
+});
+
+test("the app creates the task session once, outside the per-message code, so 'continue' in a later message finds the task", async () => {
+  const { readFileSync } = await import("node:fs");
+  const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+  assert.match(main, /^const browserSession = createBrowserSession\(\);$/m, "created once at the top level");
+  assert.equal((main.match(/createBrowserSession\(\)/g) ?? []).length, 1);
+  assert.match(main, /session: browserSession/); assert.match(main, /modelWait: nextKeyWaitMs/); assert.match(main, /onContinue:/);
 });

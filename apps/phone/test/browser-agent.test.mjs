@@ -140,10 +140,10 @@ test("the default limit is 60 steps", async () => {
   assert.equal(r.status, "limit"); assert.equal(r.steps, 60);
 });
 
-test("a model that takes too long fails the step instead of hanging", async () => {
-  const t = setup({ limits: { stepMs: 30 }, askImpl: () => never() });
+test("a model that never answers is waited for, and only given up on after the full waiting time, never left hanging", async () => {
+  const t = setup({ limits: { stepMs: 30, maxModelWaitMs: 0 }, askImpl: () => never() });
   const r = await within(runBrowserAgent("Open the docs", t.deps), 1000, "run");
-  assert.equal(r.status, "failed"); assert.match(r.summary, /too long|time/i);
+  assert.equal(r.status, "failed"); assert.match(r.summary, /time/i); assert.match(r.summary, /continue/i);
 });
 
 test("a page that is still loading is waited for, a closed panel ends the run", async () => {
@@ -207,10 +207,10 @@ test("only one run at a time", async () => {
   assert.equal((await runner.run("C", setup({ replies: [reply({ action: "done", summary: "ok" })] }).deps)).status, "done");
 });
 
-test("an error thrown by the model service fails the run cleanly", async () => {
-  const t = setup({ askImpl: async () => { throw new Error("rate limited"); } });
+test("an error from the model service that waiting cannot fix fails the run cleanly", async () => {
+  const t = setup({ askImpl: async () => { throw new Error("The API key is invalid."); } });
   const r = await runBrowserAgent("Do it", t.deps);
-  assert.equal(r.status, "failed"); assert.match(r.summary, /rate limited/);
+  assert.equal(r.status, "failed"); assert.match(r.summary, /API key is invalid/);
   assert.ok(t.log.entries().every((e) => e.status !== "running"));
 });
 
@@ -447,4 +447,123 @@ test("after a reply that was not a usable action, the model is reminded of the e
   const t = setup({ replies: ["I will click the button now", reply({ action: "done", summary: "ok" })] });
   await runBrowserAgent("Do it", t.deps);
   assert.match(t.prompts[1].user, /ONE JSON object/); assert.match(t.prompts[1].user, /"action":"click"/);
+});
+
+/* ---------- when the AI model runs out: wait and carry on, never start over ---------- */
+
+const RATE = () => new Error("Groq is rate limiting this key right now (HTTP 429). Try again shortly.");
+const NONE = () => new Error("No model is ready. Add a free provider key under LLM API KEYS, or load an on-device model in Local models.");
+const flaky = (failures, replies, makeError = RATE) => { let n = 0; const q = [...replies]; return async (prompt) => { if (n++ < failures) throw makeError(); return q.shift() ?? reply({ action: "done", summary: "ok" }); }; };
+
+test("a model that is briefly unavailable is retried on the same step, without any fuss", async () => {
+  const t = setup({ askImpl: flaky(2, [reply({ action: "click", id: "e1" }), reply({ action: "done", summary: "ok" })]) });
+  const r = await runBrowserAgent("Open docs", t.deps);
+  assert.equal(r.status, "done"); assert.deepEqual(acts(t.calls), [{ cmd: "click", id: "e1" }]);
+  assert.equal(r.steps, 2, "the failed attempts are not steps");
+});
+
+test("when every model is used up, the run pauses on that step, tells the owner, and carries on from the same step when one works", async () => {
+  const waits = [];
+  const t = setup({ askImpl: flaky(5, [reply({ action: "scroll", by: 10 }), reply({ action: "click", id: "e1" }), reply({ action: "done", summary: "ok" })], NONE) });
+  // one good step first, so there is history to keep
+  let asked = 0; const inner = t.deps.ask;
+  t.deps.ask = async (p, s) => { asked++; t.prompts.push(p); return inner(p, s); };
+  t.deps.waitForModel = async (info) => { waits.push(info); return "retry"; };
+  const r = await runBrowserAgent("Open docs", t.deps);
+  assert.equal(r.status, "done");
+  assert.equal(waits.length, 1); assert.match(waits[0].message, /AI model/i); assert.ok(waits[0].seconds >= 5 && waits[0].seconds <= 300);
+  assert.equal(t.navs.length, 0, "the page was never reset");
+  assert.deepEqual(acts(t.calls).map((c) => c.cmd), ["scroll", "click"], "every action ran once, in order");
+  assert.match(t.prompts.at(-1).user, /Step 3 of/, "the step numbers carried on");
+  assert.ok(t.log.entries().some((e) => /Waiting for an AI model/i.test(e.title)));
+  assert.ok(t.log.entries().every((e) => e.status !== "running" && e.status !== "waiting"));
+});
+
+test("the wait follows what the keys say, within sensible limits", async () => {
+  const seen = [];
+  const t = setup({ askImpl: flaky(5, [reply({ action: "done", summary: "ok" })], NONE) });
+  t.deps.modelWait = async () => 42_000; t.deps.waitForModel = async (info) => { seen.push(info.seconds); return "retry"; };
+  await runBrowserAgent("x", t.deps);
+  assert.ok(seen[0] >= 42 && seen[0] <= 50, String(seen[0]));
+  const far = setup({ askImpl: flaky(5, [reply({ action: "done", summary: "ok" })], NONE) });
+  far.deps.modelWait = async () => 3_600_000; far.deps.waitForModel = async (info) => { seen.push(info.seconds); return "retry"; };
+  await runBrowserAgent("x", far.deps);
+  assert.equal(seen[1], 300, "never longer than five minutes at a time");
+  const unknown = setup({ askImpl: flaky(5, [reply({ action: "done", summary: "ok" })], NONE) });
+  unknown.deps.waitForModel = async (info) => { seen.push(info.seconds); return "retry"; };
+  await runBrowserAgent("x", unknown.deps);
+  assert.ok(seen[2] >= 5 && seen[2] <= 300);
+});
+
+test("the pause gets longer the more often it is needed, and the owner can stop it", async () => {
+  const seen = [];
+  const t = setup({ askImpl: flaky(40, [], NONE) });
+  t.deps.waitForModel = async (info) => { seen.push(info.seconds); return seen.length >= 4 ? "stop" : "retry"; };
+  const r = await runBrowserAgent("x", t.deps);
+  assert.equal(r.status, "stopped"); assert.ok(seen[1] >= seen[0] && seen[3] >= seen[2]);
+});
+
+test("Stop while waiting for a model ends the run at once", async () => {
+  const t = setup({ askImpl: flaky(40, [], NONE) });
+  t.deps.waitForModel = () => new Promise(() => {});
+  const run = runBrowserAgent("x", t.deps);
+  setTimeout(() => t.controller.abort(), 30);
+  const r = await within(run, 500, "run");
+  assert.equal(r.status, "stopped"); assert.ok(t.log.entries().every((e) => e.status !== "waiting"));
+});
+
+test("without a way to wait (no owner prompt), a model that never comes back ends the run but keeps its progress", async () => {
+  const t = setup({ askImpl: flaky(100, [], NONE), limits: { maxModelWaitMs: 0 } });
+  const r = await runBrowserAgent("x", t.deps);
+  assert.equal(r.status, "failed"); assert.match(r.summary, /continue/i); assert.ok(r.state);
+});
+
+test("errors that waiting cannot fix still end the run at once", async () => {
+  const t = setup({ askImpl: async () => { throw new Error("The selected provider is not supported by ULTRON."); } });
+  t.deps.waitForModel = async () => { throw new Error("must not wait"); };
+  const r = await runBrowserAgent("x", t.deps);
+  assert.equal(r.status, "failed"); assert.match(r.summary, /not supported/);
+});
+
+test("a model that answers too slowly is waited for, not given up on", async () => {
+  let n = 0;
+  const t = setup({ limits: { stepMs: 20 }, askImpl: (p) => (n++ === 0 ? new Promise(() => {}) : Promise.resolve(reply({ action: "done", summary: "ok" }))) });
+  t.deps.waitForModel = async () => "retry";
+  const r = await within(runBrowserAgent("x", t.deps), 1500, "run");
+  assert.equal(r.status, "done");
+});
+
+/* ---------- carrying on after a run ends ---------- */
+
+test("a run that ends before it is done hands back its state, and a new run can carry on from it", async () => {
+  const t = setup({ limits: { maxSteps: 2 }, replies: [reply({ note: "fact A", action: "scroll", by: 1 }), reply({ action: "scroll", by: 2 })] });
+  const first = await runBrowserAgent("Collect facts", t.deps);
+  assert.equal(first.status, "limit"); assert.equal(first.steps, 2); assert.match(first.summary, /continue/i);
+  assert.equal(first.state.stepsDone, 2); assert.equal(first.state.goal, "Collect facts");
+
+  const second = setup({ limits: { maxSteps: 3 }, replies: [reply({ action: "scroll", by: 3 }), reply({ action: "done", summary: "All done." })] });
+  second.deps.resume = first.state;
+  const r = await runBrowserAgent("Collect facts", second.deps);
+  assert.equal(r.status, "done"); assert.equal(r.steps, 4, "step numbers carry on: 2 before, 2 now");
+  assert.match(second.prompts[0].user, /Step 3 of/);
+  assert.match(second.prompts[0].user, /fact A/, "the notes are kept");
+  assert.match(second.prompts[0].user, /scrolled/, "the history is kept");
+  assert.equal(second.navs.length, 0, "nothing is opened again");
+});
+
+test("stopping by hand also keeps the state, so the owner can carry on later", async () => {
+  const t = setup({ askImpl: () => new Promise(() => {}) });
+  const run = runBrowserAgent("Look", t.deps);
+  setTimeout(() => t.controller.abort(), 20);
+  const r = await within(run, 500, "run");
+  assert.equal(r.status, "stopped"); assert.equal(r.state.goal, "Look");
+});
+
+test("a resumed run starts with fresh counters, so earlier trouble does not end it at once", async () => {
+  const bad = setup({ replies: ["nonsense", "nonsense", "nonsense"] });
+  const first = await runBrowserAgent("Do it", bad.deps);
+  assert.equal(first.status, "failed");
+  const again = setup({ replies: ["nonsense", reply({ action: "done", summary: "fine" })] });
+  again.deps.resume = first.state;
+  assert.equal((await runBrowserAgent("Do it", again.deps)).status, "done");
 });

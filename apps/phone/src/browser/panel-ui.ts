@@ -22,6 +22,10 @@ export type PanelUiOptions = {
   watchMs?: number;
   /** How long reveal waits for the browser view to settle on screen before it is measured. */
   settleMs?: number;
+  /** How often the countdown for an unavailable AI model ticks (a second). */
+  tickMs?: number;
+  /** Shown as a Continue button when a task ended before it was done. */
+  onContinue?: () => void;
   /** Called once when the card is closed (for example to wipe a guest browser). */
   onClose?: () => void;
 };
@@ -34,6 +38,7 @@ export function mountBrowserPanel(host: HTMLElement, opts: PanelUiOptions) {
   const win = opts.win ?? (doc.defaultView as unknown as NonNullable<PanelUiOptions["win"]>);
   let collapsed = false; let shown = false; let finished = false; let closed = false; let scheduled = false; let lastKey = ""; let watcher: ReturnType<typeof setInterval> | null = null;
   let ask: HTMLElement | null = null;
+  let resumeBtn: HTMLButtonElement | null = null;
 
   const el = <K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] => {
     const n = doc.createElement(tag); n.className = className; if (text !== undefined) n.textContent = text; return n;
@@ -163,6 +168,42 @@ export function mountBrowserPanel(host: HTMLElement, opts: PanelUiOptions) {
       finished = true; ask?.remove(); ask = null;
       status.textContent = summary; status.dataset.kind = kind;
       stop.textContent = "Close";
+      resumeBtn?.remove(); resumeBtn = null;
+      if (kind !== "done" && opts.onContinue) {
+        resumeBtn = el("button", "bpanel-resume", "Continue"); resumeBtn.setAttribute("type", "button");
+        resumeBtn.addEventListener("click", () => opts.onContinue?.());
+        root.append(resumeBtn);
+      }
+    },
+    /** A finished card becomes a working one again, for a task that carries on from where it ended. */
+    reopen(): void {
+      if (closed) return;
+      finished = false; stop.textContent = "Stop";
+      status.textContent = ""; delete status.dataset.kind;
+      resumeBtn?.remove(); resumeBtn = null;
+    },
+    isClosed: (): boolean => closed,
+    /** No AI model is available: say so, count down to the next try, and let the owner try at once or stop. */
+    waitForModel(message: string, seconds: number, signal: AbortSignal): Promise<"retry" | "stop"> {
+      ask?.remove(); ask = null;
+      if (signal.aborted) return Promise.resolve("stop");
+      return new Promise<"retry" | "stop">((resolve) => {
+        const box = el("div", "bpanel-ask");
+        box.setAttribute("role", "alert");
+        box.append(el("p", "bpanel-q", message));
+        const count = el("p", "bpanel-count"); box.append(count);
+        const row = el("div", "bpanel-btns");
+        let left = Math.max(1, Math.round(seconds));
+        const paint = (): void => { count.textContent = `Next try in ${left} s`; };
+        let timer: ReturnType<typeof setInterval> | null = null;
+        const done = (v: "retry" | "stop"): void => { if (timer) clearInterval(timer); signal.removeEventListener("abort", abort); box.remove(); if (ask === box) ask = null; resolve(v); };
+        const abort = (): void => done("stop");
+        const yes = el("button", "bpanel-yes", "Try now"); yes.setAttribute("type", "button"); yes.addEventListener("click", () => done("retry"));
+        const no = el("button", "bpanel-no", "Stop"); no.setAttribute("type", "button"); no.addEventListener("click", () => done("stop"));
+        row.append(yes, no); box.append(row); root.insertBefore(box, status); ask = box; paint();
+        timer = setInterval(() => { left -= 1; if (left <= 0) done("retry"); else paint(); }, opts.tickMs ?? 1000);
+        signal.addEventListener("abort", abort, { once: true });
+      });
     },
     close,
   };

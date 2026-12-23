@@ -46,3 +46,10 @@ export function detectBrowserTask<A extends IntentAccount>(text: string, account
   if (accounts.length === 1) return { kind: "run", goal, account: accounts[0]! };
   return { kind: "choose", goal, accounts: [...accounts] };
 }
+
+const CONTINUE = /^(?:(?:ultron|please|ok|okay|yes|now|so)[,!\s]+)*(?:continue|keep going|carry on|resume|go on|proceed|try again|كمّل|كمل|استمر|تابع|أكمل|اكمل|واصل)(?:\s+(?:the|this|that|it|my)?\s*(?:task|work|job)?)?[\s.!؟?]*$/iu;
+
+/** A short message that only asks to carry on (not a longer sentence that happens to contain the word). */
+export function isContinueRequest(text: string): boolean {
+  return typeof text === "string" && text.length <= 60 && CONTINUE.test(text.trim());
+}

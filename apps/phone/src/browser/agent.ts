@@ -11,7 +11,9 @@ import type { AgentCommand, AgentResult, CaptureCrop } from "./browser-native";
  */
 
 export type RunStatus = "done" | "stopped" | "failed" | "limit";
-export type RunResult = { status: RunStatus; summary: string; steps: number };
+/** Everything needed to carry on a run later from the same step: the history, the notes and how far it got. The page itself stays open. */
+export type RunState = { goal: string; history: string[]; notes: string[]; stepsDone: number; readResult: string };
+export type RunResult = { status: RunStatus; summary: string; steps: number; state: RunState };
 
 export type AgentLog = {
   start(kind: "thought" | "tool" | "text", title: string, opts?: { detail?: string; account?: string; status?: "running" | "waiting" | "done" | "error" }): string;
@@ -21,7 +23,7 @@ export type AgentLog = {
   finishAll(reason: string): void;
 };
 
-export type AgentLimits = { maxSteps: number; stepMs: number; nativeMs: number; runMs: number; notReadyRetries: number; notReadyDelayMs: number };
+export type AgentLimits = { maxSteps: number; stepMs: number; nativeMs: number; runMs: number; notReadyRetries: number; notReadyDelayMs: number; maxModelWaitMs: number };
 
 export type AgentDeps = {
   native: {
@@ -43,6 +45,12 @@ export type AgentDeps = {
   log: AgentLog;
   account: { id: string; label: string };
   signal: AbortSignal;
+  /** Carry on an earlier run from where it ended, instead of starting again. */
+  resume?: RunState;
+  /** When no AI model is available: shows the owner a countdown with Try now / Stop. Resolves when it is time to try again. */
+  waitForModel?(info: { message: string; seconds: number; attempt: number }, signal: AbortSignal): Promise<"retry" | "stop">;
+  /** How long until a key is expected to be usable again (from the keys' cooldowns), or null when unknown. */
+  modelWait?(): Promise<number | null>;
   /** Where `search` goes. Defaults to DuckDuckGo. */
   searchEngine?: SearchEngine;
   /** A skill: extra guidance for the model, extra words that need the owner's OK, and a note shown with each such question. */
@@ -62,7 +70,7 @@ export type AgentDeps = {
   sleep?: (ms: number) => Promise<void>;
 };
 
-const DEFAULTS: AgentLimits = { maxSteps: MAX_STEPS, stepMs: 60_000, nativeMs: 20_000, runMs: 30 * 60_000, notReadyRetries: 20, notReadyDelayMs: 500 };
+const DEFAULTS: AgentLimits = { maxSteps: MAX_STEPS, stepMs: 60_000, nativeMs: 20_000, runMs: 30 * 60_000, notReadyRetries: 20, notReadyDelayMs: 500, maxModelWaitMs: 90 * 60_000 };
 const MAX_INVALID = 3;
 const MAX_REFUSED = 5;
 const MAX_FAILED = 5;
@@ -74,6 +82,10 @@ const REPEAT_FAIL = 5;
 const clip = (s: unknown, n: number): string => String(s ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, n);
 /** Page text keeps its line breaks (headings, list items, table rows). */
 const clipText = (s: unknown, n: number): string => String(s ?? "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim().slice(0, n);
+
+/** Trouble that passes: a limit that resets, no key free right now, a slow or unreachable provider. Waiting can fix these. */
+const TEMPORARY = /no model is ready|no working provider key|no provider key|rate.?limit|too many requests|\b429\b|quota|exhaust|cooldown|try again|temporar|overload|capacity|\b50[0234]\b|timed out|time.?out|took too long|network|failed to fetch|fetch failed|connection|offline|unavailable/i;
+const PAUSES = [20, 40, 60, 120, 180, 300];
 
 class Timeout extends Error { constructor(what: string) { super(`${what} took too long`); this.name = "Timeout"; } }
 
@@ -159,14 +171,15 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
   const { log, signal, account } = deps;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const started = Date.now();
-  const history: string[] = [];
-  const notes: string[] = [];
+  const history: string[] = [...(deps.resume?.history ?? [])];
+  const notes: string[] = [...(deps.resume?.notes ?? [])];
   const engine: SearchEngine = deps.searchEngine ?? "duckduckgo";
-  let steps = 0; let invalid = 0; let refused = 0; let failed = 0; let asks = 0; let readResult = ""; let lastKey = ""; let repeat = 0;
+  const base = deps.resume?.stepsDone ?? 0;
+  let steps = base; let invalid = 0; let refused = 0; let failed = 0; let asks = 0; let readResult = deps.resume?.readResult ?? ""; let lastKey = ""; let repeat = 0;
 
   const end = (status: RunStatus, summary: string): RunResult => {
     if (status === "stopped") log.finishAll(summary); else log.finishAll(status === "done" ? "Finished." : summary);
-    return { status, summary, steps };
+    return { status, summary, steps, state: { goal, history: [...history], notes: [...notes], stepsDone: steps, readResult } };
   };
   const stopped = (): RunResult => end("stopped", "Stopped by you.");
 
@@ -233,7 +246,57 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
     } catch { return { ok: false, error: "capture_failed" }; }
   }
 
-  for (let n = 1; n <= L.maxSteps; n++) {
+  /**
+   * Asks the model for the next action. Trouble that passes (every key used up, a rate limit, a slow provider) never ends the run:
+   * it is retried at once, then the run pauses on this step with a countdown and tries again, as often as needed. History, notes and
+   * the open page are untouched, so the run carries on from this exact step.
+   */
+  async function askModel(prompt: { system: string; user: string }, thought: string): Promise<{ text: string } | { result: RunResult }> {
+    let quick = 0; let pauses = 0; let waitedMs = 0; let waitRow: string | null = null;
+    const closeRow = (detail: string): void => { if (waitRow) { log.finish(waitRow, { detail }); waitRow = null; } };
+    for (;;) {
+      try {
+        const raced = await raceStop(limit(deps.ask(prompt, signal), L.stepMs, "The model"), signal);
+        if (raced.stopped) return { result: stopped() };
+        closeRow("An AI model is available again, so I carried on.");
+        return { text: raced.value };
+      } catch (e) {
+        if (signal.aborted) return { result: stopped() };
+        const raw = e instanceof Error ? e.message : String(e);
+        if (!(e instanceof Timeout) && !TEMPORARY.test(raw)) {
+          const message = `The model failed: ${clip(raw, 200)}`;
+          log.finish(thought, { status: "error", title: "The model did not answer", detail: message });
+          closeRow("Stopped.");
+          return { result: end("failed", message) };
+        }
+        if (quick < 2) {
+          quick++;
+          const w = await raceStop(sleep(1500 * quick), signal);
+          if (w.stopped) return { result: stopped() };
+          continue;
+        }
+        quick = 0; pauses++;
+        let seconds = PAUSES[Math.min(pauses, PAUSES.length) - 1]!;
+        try { const known = await deps.modelWait?.(); if (typeof known === "number" && known > 0) seconds = Math.min(300, Math.max(5, Math.ceil(known / 1000) + 2)); } catch { /* keep the usual pause */ }
+        if (waitedMs + seconds * 1000 > L.maxModelWaitMs) {
+          log.finish(thought, { status: "error", title: "No AI model was available" });
+          closeRow("Gave up waiting.");
+          return { result: end("failed", "No AI model has been available for a long time. Nothing is lost: say “continue” when a key works again (add one under LLM API KEYS if you like) and I will carry on from this step.") };
+        }
+        const message = `No AI model is available right now (every key is used up or busy). I will try again in ${seconds} seconds and carry on from this step.`;
+        if (!waitRow) waitRow = log.start("tool", "Waiting for an AI model", { status: "waiting", account: account.label, detail: message });
+        else log.setTitle(waitRow, "Waiting for an AI model");
+        const decision = deps.waitForModel
+          ? await raceStop(deps.waitForModel({ message, seconds, attempt: pauses }, signal), signal)
+          : await raceStop(sleep(seconds * 1000).then((): "retry" => "retry"), signal);
+        if (decision.stopped || decision.value === "stop") { closeRow("Stopped."); return { result: stopped() }; }
+        waitedMs += seconds * 1000;
+      }
+    }
+  }
+
+  for (let i = 1; i <= L.maxSteps; i++) {
+    const n = base + i;
     if (signal.aborted) return stopped();
     if (Date.now() - started > L.runMs) return end("limit", "Stopped because this run took too long.");
 
@@ -243,19 +306,11 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
     steps = n;
 
     const thought = log.start("thought", "Thinking about the next step", { account: account.label });
-    const prompt = buildStepPrompt({ goal, accountLabel: account.label, snapshot: snap, history, stepNo: n, maxSteps: L.maxSteps, notes, ...(readResult ? { readResult } : {}), ...(deps.capture ? { saved: deps.capture.count() } : {}), ...(deps.skill ? { skill: { name: deps.skill.name, guidance: deps.skill.guidance } } : {}) });
+    const prompt = buildStepPrompt({ goal, accountLabel: account.label, snapshot: snap, history, stepNo: n, maxSteps: base + L.maxSteps, notes, ...(readResult ? { readResult } : {}), ...(deps.capture ? { saved: deps.capture.count() } : {}), ...(deps.skill ? { skill: { name: deps.skill.name, guidance: deps.skill.guidance } } : {}) });
     readResult = "";
-    let text: string;
-    try {
-      const raced = await raceStop(limit(deps.ask(prompt, signal), L.stepMs, "The model"), signal);
-      if (raced.stopped) return stopped();
-      text = raced.value;
-    } catch (e) {
-      if (signal.aborted) return stopped();
-      const message = e instanceof Timeout ? "The model took too long to answer." : `The model failed: ${clip(e instanceof Error ? e.message : e, 200)}`;
-      log.finish(thought, { status: "error", title: "The model did not answer", detail: message });
-      return end("failed", message);
-    }
+    const answer = await askModel(prompt, thought);
+    if ("result" in answer) return answer.result;
+    const text = answer.text;
     if (signal.aborted) return stopped();
 
     const parsed = parseModelAction(text);
@@ -368,7 +423,7 @@ export async function runBrowserAgent(goal: string, deps: AgentDeps): Promise<Ru
       if (++failed >= MAX_FAILED) return end("failed", "Things kept failing on the page, so I stopped.");
     }
   }
-  return end("limit", `Stopped after ${L.maxSteps} steps without finishing.`);
+  return end("limit", `Stopped after ${L.maxSteps} steps without finishing. Say “continue” and I will carry on from here.`);
 }
 
 /** Only one run at a time. */

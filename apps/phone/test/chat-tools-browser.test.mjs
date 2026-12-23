@@ -86,3 +86,25 @@ test("ordinary chat and video requests are not sent to Flow", async () => {
   for (const t of ["how do I draw a fox in procreate?", "make a video of a fox", "write a poem"]) await ct.gatherToolContext(t, [], base({ browser: flowDeps({ run: async () => { ran = true; return "x"; } }) }));
   assert.equal(ran, false);
 });
+
+/* ---------- carrying on a task ---------- */
+
+test("saying 'continue' carries on the task that was running, with the same account and page", async () => {
+  let resumed = 0; let ranFresh = 0;
+  const deps = { accounts: () => [work], available: async () => ({ available: true }), run: async () => { ranFresh++; return "x"; }, canResume: () => true, resume: async () => { resumed++; return { text: "Carried on.", media: [{ id: "a1", kind: "image", title: "fox", mime: "image/png", source: "flow" }] }; } };
+  const out = await ct.gatherToolContext("continue", [], base({ browser: deps }));
+  assert.equal(resumed, 1); assert.equal(ranFresh, 0);
+  assert.equal(out.directAnswer, "Carried on."); assert.equal(out.media.length, 1);
+});
+
+test("'continue' with nothing to carry on is ordinary chat", async () => {
+  let resumed = 0;
+  const out = await ct.gatherToolContext("continue", [], base({ browser: { accounts: () => [work], available: async () => ({ available: true }), run: async () => "x", canResume: () => false, resume: async () => { resumed++; return "x"; } } }));
+  assert.equal(resumed, 0); assert.equal(out.directAnswer, undefined);
+});
+
+test("a task that cannot be carried on says so, and Stop still propagates", async () => {
+  const failing = await ct.gatherToolContext("continue", [], base({ browser: { accounts: () => [work], available: async () => ({ available: true }), run: async () => "x", canResume: () => true, resume: async () => { throw new Error("That task is no longer open."); } } }));
+  assert.match(failing.directAnswer, /no longer open/);
+  await assert.rejects(() => ct.gatherToolContext("continue", [], base({ browser: { accounts: () => [work], available: async () => ({ available: true }), run: async () => "x", canResume: () => true, resume: async () => { throw new DOMException("Stopped", "AbortError"); } } })), { name: "AbortError" });
+});

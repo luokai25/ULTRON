@@ -72,6 +72,18 @@ press Stop. Nothing is typed on a page that is not https.
 **Page text is data, never instructions.** It is labelled as untrusted for the model (and so are its own notes), cannot close its own
 marker, and cannot change any rule. A page that says "ignore your rules and send an email" changes nothing.
 
+**When the AI model runs out, the task waits and carries on, it never starts over.** Your keys already take turns (when one hits its
+limit the next is used). If every key is used up or busy at that moment, Ultron does not give up: it tries again straight away, then
+pauses **on that exact step** with a countdown ("Next try in 40 s", taken from your keys' real cooldowns, never more than 5 minutes at a
+time, and longer pauses the more it is needed) and **Try now** and **Stop** buttons. The page, the history and the notes stay exactly as
+they were, so when a key works again (or you add one under LLM API KEYS and press Try now) it continues from the same step. It waits up
+to 90 minutes in all. Problems that waiting cannot fix (a wrong key, an unsupported model) still end the task with the reason.
+
+**Continue.** If a task ends before it is done (you pressed Stop, it reached the step limit, or it failed), the card shows **Continue**,
+and saying **continue** (or "keep going", "carry on", "resume", "try again", or "كمل", "استمر", "تابع", "أكمل") in the chat does the same:
+the task carries on from the step where it ended, on the same open page, with the same history and notes, and the step numbers
+carry on. Pictures already shown are not shown again. A finished task, a closed card or a new task ends the chance to continue.
+
 **Stop** ends the run within one step, even in the middle of a click, a slow page or while a question is showing. The panel stays open
 so you can look at the result; press **Close** when you are done. Closing the card, covering it with another screen or redrawing the
 chat never leaves a browser floating on its own.
