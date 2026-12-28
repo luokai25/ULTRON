@@ -84,9 +84,16 @@ android {
         }
     }
 
+    // proot (the Ubuntu engine) is compiled from pinned source by tools/build_proot.sh; no binary is committed.
+    sourceSets {
+        main.jniLibs.srcDirs += file("$buildDir/ultronProot")
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging true
+            // The loader is linked at a fixed address; leave it exactly as built.
+            keepDebugSymbols += "**/libproot-loader.so"
         }
     }
 
@@ -112,6 +119,24 @@ android {
             }
         }
     }
+}
+
+// Ultron's Ubuntu engine for every ABI the APK ships.
+def prootTargets = ["arm64-v8a": "aarch64-linux-android26-clang", "x86_64": "x86_64-linux-android26-clang"]
+prootTargets.each { abi, compiler ->
+    def task = tasks.register("buildProot_${abi.replace('-', '_')}", Exec) {
+        def script = rootProject.file('tools/build_proot.sh')
+        def output = file("$buildDir/ultronProot/$abi")
+        inputs.file(script)
+        outputs.dir(output)
+        doFirst {
+            def bin = "${android.ndkDirectory}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            environment 'AR', "$bin/llvm-ar"
+            commandLine 'bash', script.absolutePath, output.absolutePath, "$bin/$compiler",
+                "$bin/llvm-strip", "$bin/llvm-objcopy", "$bin/llvm-objdump"
+        }
+    }
+    tasks.named('preBuild') { dependsOn task }
 }
 
 repositories {

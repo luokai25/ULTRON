@@ -1,0 +1,52 @@
+#!/bin/bash
+# Ultron's tool forge: tools he writes for himself, kept in /root/tools so they survive reinstalls.
+TOOLS=/root/tools
+die() { echo "ultron-tool: $*" >&2; exit 1; }
+valid() { [[ "$1" =~ ^[a-z][a-z0-9-]{1,39}$ ]] || die "tool names are 2-40 lowercase letters, digits or dashes"; }
+need() { valid "$1"; [ -x "$TOOLS/$1/run" ] || die "no tool named $1"; }
+# After a reinstall the tools are still in /root but their commands are gone.
+relink() {
+  for dir in "$TOOLS"/*/; do
+    [ -x "${dir}run" ] || continue
+    name=$(basename "$dir")
+    command -v "$name" >/dev/null 2>&1 || ln -sfn "$TOOLS/$name/run" "/usr/local/bin/$name" 2>/dev/null
+  done
+}
+mkdir -p "$TOOLS"
+case "${1:-list}" in
+  new)
+    name="${2:-}"; description="${3:-}"; source="${4:--}"
+    valid "$name"
+    [ -n "$description" ] || die 'usage: ultron-tool new NAME "what it does" [script-file]  (or script on stdin)'
+    link="/usr/local/bin/$name"
+    existing=$(command -v "$name" 2>/dev/null)
+    if [ -n "$existing" ] && [ "$(readlink "$existing" 2>/dev/null)" != "$TOOLS/$name/run" ]; then
+      die "'$name' is already a system command; pick another name"
+    fi
+    body=$(cat -- "$source") || die "could not read the script"
+    [ -n "$body" ] || die "the script is empty"
+    mkdir -p "$TOOLS/$name"
+    case "$body" in
+      '#!'*) printf '%s\n' "$body" > "$TOOLS/$name/run" ;;
+      *) printf '#!/usr/bin/env bash\n%s\n' "$body" > "$TOOLS/$name/run" ;;
+    esac
+    printf '%s\n' "$description" | head -n 1 > "$TOOLS/$name/description"
+    chmod +x "$TOOLS/$name/run"
+    ln -sfn "$TOOLS/$name/run" "$link"
+    echo "Tool '$name' created. Run it with: $name [arguments]"
+    ;;
+  list)
+    relink
+    found=0
+    for dir in "$TOOLS"/*/; do
+      [ -x "${dir}run" ] || continue
+      found=1
+      printf '%s - %s\n' "$(basename "$dir")" "$(cat "${dir}description" 2>/dev/null)"
+    done
+    [ "$found" = 1 ] || echo "No tools yet."
+    ;;
+  show) need "${2:-}"; cat "$TOOLS/$2/run" ;;
+  run) need "${2:-}"; name="$2"; shift 2; exec "$TOOLS/$name/run" "$@" ;;
+  remove) need "${2:-}"; rm -rf -- "${TOOLS:?}/$2"; rm -f -- "/usr/local/bin/$2"; echo "Removed $2." ;;
+  *) die "usage: ultron-tool new|list|show|run|remove" ;;
+esac

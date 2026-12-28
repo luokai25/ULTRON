@@ -1,0 +1,101 @@
+name: Ubuntu Environment Test
+
+# Installs Ultron's Ubuntu inside the real app on an Android 14 emulator and uses it. Publishes nothing.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/phone/android/**"
+      - ".github/workflows/ubuntu-environment.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ubuntu-environment-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  device-test:
+    name: Run Ubuntu on an Android emulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.12.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.11
+      - name: Build web assets
+        run: |
+          set -euo pipefail
+          pnpm install --no-frozen-lockfile
+          pnpm build
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install Android components
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1" \
+            "emulator" "system-images;android-34;google_apis;x86_64"
+          yes | sdkmanager --licenses > /dev/null || true
+      - name: Sync Capacitor and assets
+        working-directory: apps/phone
+        run: |
+          set -euo pipefail
+          npx cap sync android
+          python3 -m pip install --quiet --disable-pip-version-check pillow
+          cd android && python3 tools/generate_assets.py
+      - name: Build the app and its test
+        working-directory: apps/phone/android
+        run: |
+          set -euo pipefail
+          gradle :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon --console=plain --max-workers=2 2>&1 | tee build.log
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          for ABI in arm64-v8a x86_64; do
+            unzip -l "$APK" | grep "lib/$ABI/libproot.so"
+            unzip -l "$APK" | grep "lib/$ABI/libproot-loader.so"
+          done
+      - name: Start the emulator
+        run: |
+          set -euo pipefail
+          sudo chmod 666 /dev/kvm
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd --force --name ubuntu-api34 --package "system-images;android-34;google_apis;x86_64" --device pixel_6
+          nohup "$ANDROID_HOME/emulator/emulator" -avd ubuntu-api34 -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect \
+            -no-snapshot -wipe-data -partition-size 4096 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          timeout 600 adb wait-for-device
+          timeout 600 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 5; done'
+      - name: Run Ubuntu inside the app
+        working-directory: apps/phone/android
+        run: |
+          set -euo pipefail
+          adb logcat -c
+          gradle :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=app.ultron.mobile.UbuntuEnvironmentTest \
+            --no-daemon --console=plain --stacktrace --max-workers=2
+      - name: Show what happened inside Ubuntu
+        if: always()
+        run: |
+          adb logcat -d -s UltronUbuntuTest TestRunner | tail -200 > "$RUNNER_TEMP/ubuntu.log" || true
+          cat "$RUNNER_TEMP/ubuntu.log" || true
+      - name: Report failure details
+        if: failure()
+        run: |
+          # Annotations can be read without downloading the full log.
+          for file in "$RUNNER_TEMP/ubuntu.log" apps/phone/android/build.log; do
+            [ -f "$file" ] || continue
+            grep -E "error|Error|FAIL|failed|Exception|avc:|denied|proot" "$file" | tail -15 | while IFS= read -r line; do echo "::error::${line:0:900}"; done || true
+          done

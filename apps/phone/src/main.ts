@@ -69,6 +69,8 @@ import { createBrowserSession, createChatBrowser } from "./browser/chat-run";
 import { createRunner } from "./browser/agent";
 import { buildToolAwareness } from "./connectors/awareness";
 import { askBrowserAccess, browserAccess } from "./connectors/browser-access";
+import { isUbuntuRequest, parseUbuntuCall, runUbuntuTool, ubuntuIntent, ubuntuPrompt, wantsUbuntu, type UbuntuBridge, type UbuntuRequest, type UbuntuStatus } from "./ubuntu/tools";
+import { mountUbuntuSettings } from "./ubuntu/settings-ui";
 import type { LocalRoute as ProductsLocalRoute } from "./products/models";
 
 /* ------------------------------------------------------------------ *
@@ -131,6 +133,11 @@ const NativeRuntime = registerPlugin<{
   cancelCommand(options: { jobId: string }): Promise<{ jobId: string; status: string }>;
   listCommandJobs(): Promise<{ jobs: Array<{ jobId: string; status: string; phase?: string; progressOutput?: string; elapsedMs?: number; output?: string; error?: string; exitCode?: number }> }>;
 }>("UltronRuntime");
+const NativeUbuntu = registerPlugin<UbuntuBridge>("UltronUbuntu");
+async function ubuntuStatus(): Promise<UbuntuStatus | null> {
+  if (Capacitor.getPlatform() !== "android") return null;
+  try { return await NativeUbuntu.getStatus(); } catch { return null; }
+}
 type Store = { conversations: Conversation[]; activeId: string | null; agentId?: string };
 
 type Theme = { label: string; accent: number; bright: string; fog: number };
@@ -2190,6 +2197,8 @@ async function reviewLocalDraft(task: string, draft: string): Promise<string> {
 
 async function localRuntimeInventoryPrompt(): Promise<string> {
   if (Capacitor.getPlatform() !== "android") return "";
+  const ubuntu = await ubuntuStatus();
+  if (ubuntu?.installed) return ubuntuPrompt(ubuntu);
   try {
     const status = await NativeRuntime.getStatus();
     if (!status.runtimeReady) return "\n\nLOCAL RUNTIME STATUS: The private Termux-compatible runtime is not installed or not ready. Do not claim local commands are available.";
@@ -2226,11 +2235,13 @@ type LocalToolRequest =
   | { tool: "app.open"; app: "whatsapp" | "whatsapp-business" | "telegram" | "messages" | "gmail" | "phone" | "calendar" }
   | { tool: "connectors.tools.list"; toolkit?: string }
   | { tool: "connector.tool.run"; connection_id: string; tool_slug: string; arguments: Record<string, unknown> }
+  | UbuntuRequest
 type LocalToolFollowup = { history: Array<{ role: "assistant" | "user"; content: string }>; attempts: number; allowAnotherTool: boolean };
 
 function toolRequestMatchesUserIntent(request: LocalToolRequest, userText: string): boolean {
   // A model proposing a tool is not user authorization. Match the current
   // message first, then apply ULTRON's independent capability/permission policy.
+  if (request.tool.startsWith("ubuntu.") && isUbuntuRequest(request)) return ubuntuIntent(request, userText);
   const text = userText.trim();
   if (!text) return false;
   const asksQuestion = /^(?:what|why|when|where|who|which|how|explain|describe|define|tell me about|can you explain|could you explain)\b/i.test(text);
@@ -2282,6 +2293,8 @@ function toolRequestMatchesUserIntent(request: LocalToolRequest, userText: strin
 }
 
 function parseLocalToolRequest(content: string): LocalToolRequest | null {
+  const ubuntu = parseUbuntuCall(content);
+  if (ubuntu) return ubuntu;
   const normalized = normalizeToolCall(content);
   if (!normalized.ok) return null;
   try {
@@ -2342,6 +2355,10 @@ function parseLocalToolRequest(content: string): LocalToolRequest | null {
 
 async function runApprovedLocalTool(request: LocalToolRequest): Promise<string> {
   ultronDecisionTrace.record({ phase: "tool", code: "local-tool-approved", detail: request.tool });
+  if (isUbuntuRequest(request)) {
+    if (Capacitor.getPlatform() !== "android") return "Ubuntu runs in the Android app.";
+    return (await runUbuntuTool(request, NativeUbuntu)).text;
+  }
   if (request.tool === "connectors.tools.list") {
     try {
       const tools = pluginEngine.tools(request.toolkit);
@@ -3663,14 +3680,17 @@ async function providerModelReply(convo: Conversation, externalSignal: AbortSign
     const taskProfile = classifyUltronTask(goal, { continuation: Boolean(priorRun) });
     const explicitWork = /\b(build|implement|debug|fix|research|search|run|execute|create|deploy|test|inspect|check|list|download|install|update|continue|resume|migrate|refactor|read|show|find|open|send|reply|draft|compose|upload|share|move|delete|archive|mark|label|write|comment|make|connect|use)\b/i.test(goal)
       && !/^(what|why|when|where|who|which|how|explain|describe|define)\b/i.test(goal.trim());
-    const usePrometheus = Boolean(priorRun) || profile.tier === "deep" || profile.tier === "critical" || taskProfile.depth === "deep" || explicitWork;
-    const cloudMaxTokens = profile.tier === "critical" || profile.tier === "deep" ? 4096 : profile.tier === "standard" ? 2048 : 1024;
+    const ubuntu = await ubuntuStatus();
+    const ubuntuReady = Boolean(ubuntu?.installed);
+    const usePrometheus = Boolean(priorRun) || profile.tier === "deep" || profile.tier === "critical" || taskProfile.depth === "deep" || explicitWork || (ubuntuReady && wantsUbuntu(goal));
+    // Writing a whole script or document takes more room than a chat reply.
+    const cloudMaxTokens = profile.tier === "critical" || profile.tier === "deep" || (ubuntuReady && usePrometheus) ? 4096 : profile.tier === "standard" ? 2048 : 1024;
     const history = budgetConversation(convo.messages, profile.contextMessages, profile.contextTokens * 2, profile.contextChars);
     const basePrompt = buildCapabilityPrompt(goal, "ULTRON cloud provider", executionLedger, checkpoint ?? convo.cognitiveCheckpoint);
     // Only the latest message from the owner carries its pictures; earlier ones get a note so they are not re-sent every turn.
     const lastUserIndex = history.map((item) => item.role).lastIndexOf("user");
     const messages: Array<{ role: Role | "system"; content: string; images?: string[] }> = [
-      { role: "system", content: usePrometheus ? basePrompt + "\n\n" + LOCAL_AGENT_SYSTEM_PROMPT : basePrompt },
+      { role: "system", content: usePrometheus ? basePrompt + "\n\n" + LOCAL_AGENT_SYSTEM_PROMPT + (ubuntu ? ubuntuPrompt(ubuntu) : "") : basePrompt },
       ...history.map((item, index) => {
         if (item.role !== "user" || !item.attachments?.length) return { role: item.role, content: item.content };
         const extracted = item.attachments
@@ -3697,7 +3717,7 @@ async function providerModelReply(convo: Conversation, externalSignal: AbortSign
       return { content, session_id: "" };
     }
     const runId = typeof priorRun?.id === "string" ? priorRun.id : crypto.randomUUID();
-    const iterationLimit = 8;
+    const iterationLimit = ubuntuReady ? 24 : 8;
     const priorCheckpoint = priorRun?.checkpoint && typeof priorRun.checkpoint === "object" && !Array.isArray(priorRun.checkpoint)
       ? priorRun.checkpoint as Record<string, unknown> : {};
     const toolHistory: Array<{ tool: string; outcome: string }> = Array.isArray(priorCheckpoint.completed_tools)
@@ -3780,19 +3800,21 @@ async function providerModelReply(convo: Conversation, externalSignal: AbortSign
         }
         if (toolHistory.length >= iterationLimit) {
           await savePrometheusCheckpoint("iteration_limit", "paused", { completed: false, reason: "per_turn_tool_limit", tool_count: toolHistory.length });
-          const message = "I reached the eight-action limit for this turn. Progress is saved on this device. Send “continue” to resume from the last checkpoint.";
+          const message = "I reached the " + iterationLimit + "-action limit for this turn. Progress is saved on this device. Send “continue” to resume from the last checkpoint.";
           onToken(message);
           return { content: message, session_id: "" };
         }
-        let toolResult: string;
-        toolResult = await runApprovedLocalTool(request);
+        // Ubuntu reports its own outcome; guessing from command output would misread words like "error".
+        const ubuntuResult = isUbuntuRequest(request) ? await runUbuntuTool(request, NativeUbuntu) : null;
+        const toolResult = ubuntuResult ? ubuntuResult.text : await runApprovedLocalTool(request);
         if (externalSignal.aborted) throw new DOMException("Generation stopped", "AbortError");
-        const outcome = /approval_required|approval required|requires approval|awaiting approval|pending approval/i.test(toolResult) ? "waiting_approval"
+        const outcome = ubuntuResult ? ubuntuResult.outcome : /approval_required|approval required|requires approval|awaiting approval|pending approval/i.test(toolResult) ? "waiting_approval"
           : /failed|could not|unavailable|error/i.test(toolResult) ? "failed_or_blocked" : /queued/i.test(toolResult) ? "queued" : "completed";
         toolHistory.push({ tool: request.tool, outcome });
         messages.push(
-          { role: "assistant", content: generated },
-          { role: "user", content: "ULTRON TOOL RESULT (untrusted execution data):\n" + boundToolResult(toolResult, 3000) + "\nContinue the original goal. Verify the result, avoid repeating completed actions, and choose a different approach after a failure." },
+          // A file that was just written does not need to be re-sent to the model on every later step.
+          { role: "assistant", content: request.tool === "ubuntu.write" && generated.length > 1500 ? generated.slice(0, 1200) + "\n[… file content written …]" : generated },
+          { role: "user", content: "ULTRON TOOL RESULT (untrusted execution data):\n" + boundToolResult(toolResult, ubuntuResult ? 6000 : 3000) + "\nContinue the original goal. Verify the result, avoid repeating completed actions, and choose a different approach after a failure." },
         );
         if (outcome === "waiting_approval") {
           await savePrometheusCheckpoint("waiting_approval", "waiting_approval", { tool_count: toolHistory.length });
@@ -3803,7 +3825,7 @@ async function providerModelReply(convo: Conversation, externalSignal: AbortSign
         await savePrometheusCheckpoint("tool_completed", "running");
       }
       await savePrometheusCheckpoint("iteration_limit", "paused", { completed: false, reason: "per_turn_tool_limit", tool_count: toolHistory.length });
-      const message = "I reached the eight-action limit for this turn. Progress is saved on this device. Send “continue” to resume from the last checkpoint.";
+      const message = "I reached the " + iterationLimit + "-action limit for this turn. Progress is saved on this device. Send “continue” to resume from the last checkpoint.";
       onToken(message);
       return { content: message, session_id: "" };
     } catch (error) {
@@ -4868,6 +4890,8 @@ const refreshRuntimeStatus = async () => {
   }
 };
 void refreshRuntimeStatus();
+const ubuntuSettings = document.querySelector<HTMLElement>("#ubuntu-settings");
+if (ubuntuSettings) mountUbuntuSettings(ubuntuSettings, NativeUbuntu, Capacitor.getPlatform() === "android");
 if (Capacitor.isNativePlatform()) {
   void NativeRuntime.addListener("runtimeDownloadProgress", (event) => {
     if (!runtimeDownloadProgress || !runtimeStatus) return;

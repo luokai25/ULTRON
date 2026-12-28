@@ -226,6 +226,8 @@ jobs:
             unzip -l "$APK" | grep -q "lib/$ABI/libultron-llama.so"
             unzip -l "$APK" | grep -q "lib/$ABI/libllama.so"
             unzip -l "$APK" | grep -q "lib/$ABI/libmtmd.so"
+            unzip -l "$APK" | grep -q "lib/$ABI/libproot.so"
+            unzip -l "$APK" | grep -q "lib/$ABI/libproot-loader.so"
           done
 
           SIZE=$(stat -c%s "$APK")

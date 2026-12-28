@@ -14,6 +14,7 @@ This is a single-owner personal app, not a multi-user service.
 - Provider keys in an encrypted on-device vault (Android Keystore), with keys that ship inside the build seeded on first launch.
 - Plugins: Gmail, Google Calendar and Google Drive through Google's Android authorization. Connect once and it stays connected until you remove it.
 - Files ULTRON creates are stored privately on the device.
+- [Ultron's Ubuntu](docs/ULTRON-UBUNTU.md): a real Ubuntu 24.04 inside the app where Ultron writes and runs code, makes documents, builds his own tools and hands the results to the phone.
 - Android companion, voice and task-monitor integrations.
 
 ## Repository map

@@ -12,6 +12,7 @@ ultron is one Android app (`apps/phone`, a Vite client inside a Capacitor shell)
 | Key vault | `local-llm-vault.ts`, `native-secure-storage.ts`, `bundled-keys.ts` | AES-GCM vault with an Android Keystore key; build-time keys seeded once |
 | Plugins | `plugins/`, `plugins-ui.ts`, `UltronGoogleAuthPlugin.java` | Google authorization on the device; Gmail, Calendar, Drive tools |
 | Local inference | `android/` (llama.cpp) | On-device GGUF models |
+| Ubuntu environment | `src/ubuntu/`, `UltronUbuntuPlugin.java`, `ubuntu/*.java` | Ubuntu Base under proot, commands, files, Ultron's own tools ([details](ULTRON-UBUNTU.md)) |
 | Storage | `durable-store.ts`, `local-artifacts.ts` | IndexedDB for conversations, memory, skills and files |
 
 ## Boundaries

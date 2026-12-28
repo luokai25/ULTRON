@@ -13,6 +13,7 @@
 | [Tool agent](ULTRON-TOOL-AGENT.md) | How Ultron finds, checks and runs any tool of a connected app, and which model does each step |
 | [Prometheus runtime](ultron-prometheus-runtime.md) | Background reasoning, memory and self-improvement loop |
 | [Constitution](constitution/IMPLEMENTATION_MAP.md) | Mapping the owner-provided ULTRON source to implementation |
+| [Ubuntu environment](ULTRON-UBUNTU.md) | Ultron's Linux computer inside the app |
 | [Mobile inference](airllm-mobile-engine.md) | Low-memory local model execution design |
 
 ## Start here

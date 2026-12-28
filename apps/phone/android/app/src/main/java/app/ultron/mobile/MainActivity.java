@@ -14,6 +14,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(UltronWebRenderPlugin.class);
         registerPlugin(UltronDownloadsPlugin.class);
         registerPlugin(UltronBrowserPlugin.class);
+        registerPlugin(UltronUbuntuPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

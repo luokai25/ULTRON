@@ -33,3 +33,7 @@ bundled unmodified and keeps its own licence.
 - fflate (MIT), https://github.com/101arrowz/fflate
 - Merriweather (SIL Open Font License 1.1) and Open Sans (SIL Open Font License 1.1 / Apache 2.0), embedded in exported PDFs and
   shown in the in-app reader. Distributed through `@expo-google-fonts/merriweather` and `@expo-google-fonts/open-sans` (MIT).
+
+## proot and talloc
+
+The APK includes [proot](https://github.com/termux/proot) (GPL-2.0-or-later), built unmodified from a pinned commit as a separate program, and statically links [talloc](https://talloc.samba.org/) (LGPL-3.0-or-later). Sources and the exact build steps are in `apps/phone/android/tools/build_proot.sh`. Ubuntu Base is downloaded from Canonical on the user's request and is not redistributed in the APK.
