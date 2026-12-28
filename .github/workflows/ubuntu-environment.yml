@@ -95,7 +95,10 @@ jobs:
         if: failure()
         run: |
           # Annotations can be read without downloading the full log.
-          for file in "$RUNNER_TEMP/ubuntu.log" apps/phone/android/build.log; do
-            [ -f "$file" ] || continue
-            grep -E "error|Error|FAIL|failed|Exception|avc:|denied|proot" "$file" | tail -15 | while IFS= read -r line; do echo "::error::${line:0:900}"; done || true
-          done
+          adb logcat -d -s UltronUbuntuTest TestRunner AndroidRuntime | tail -80 | cut -c32-600 > "$RUNNER_TEMP/tail.log" || true
+          if [ -s "$RUNNER_TEMP/tail.log" ]; then
+            echo "::error title=device log::$(sed 's/%/%25/g' "$RUNNER_TEMP/tail.log" | awk '{printf "%s%%0A", $0}')"
+          fi
+          if [ -f apps/phone/android/build.log ]; then
+            grep -E "error:|FAILURE|What went wrong" -A3 apps/phone/android/build.log | head -20 | while IFS= read -r line; do echo "::error::${line:0:600}"; done || true
+          fi

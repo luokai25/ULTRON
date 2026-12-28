@@ -47,6 +47,11 @@ public class UbuntuEnvironmentTest {
         return job.output();
     }
 
+    private void expect(String command, String wanted) throws Exception {
+        String output = ok(command);
+        assertTrue(command + " printed: " + output, output.contains(wanted));
+    }
+
     @Test public void installsUbuntuAndDoesRealWork() throws Exception {
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         UbuntuEnvironment environment = new UbuntuEnvironment(new File(context.getFilesDir(), "ubuntu-test"),
@@ -66,10 +71,10 @@ public class UbuntuEnvironmentTest {
         try {
             environment.downloadAndInstall(Build.SUPPORTED_ABIS[0], files, (phase, done, total) -> { });
             assertTrue(environment.isInstalled());
-            assertTrue(ok("id -u; . /etc/os-release; echo $VERSION_ID").contains("0\n24.04"));
+            expect("id -u; . /etc/os-release; echo $VERSION_ID", "0\n24.04");
 
             jobs.writeFile("hello.sh", "echo \"written by the app: $1\"\n".getBytes(StandardCharsets.UTF_8), false);
-            assertTrue(ok("bash hello.sh yes").contains("written by the app: yes"));
+            expect("bash hello.sh yes", "written by the app: yes");
 
             File secret = new File(context.getFilesDir(), "ubuntu-test-secret");
             Files.write(secret.toPath(), "TOPSECRET".getBytes(StandardCharsets.UTF_8));
@@ -78,18 +83,18 @@ public class UbuntuEnvironmentTest {
             assertFalse("Ubuntu must not read the app's private files", probe.contains("TOPSECRET"));
 
             ok("apt-get update && apt-get install -y --no-install-recommends python3-minimal");
-            assertTrue(ok("python3 -c 'print(6*7)'").contains("42"));
-            assertTrue(ok("ultron-tool new double 'doubles a number' <<'T'\necho $(($1 * 2))\nT\ndouble 21").contains("42"));
+            expect("python3 -c 'print(6*7)'", "42");
+            expect("ultron-tool new double 'doubles a number' <<'T'\necho $(($1 * 2))\nT\ndouble 21", "42");
 
             UbuntuJobs.Job sleeper = jobs.start("sleep 300", null, 600_000);
             Thread.sleep(2000);
             jobs.stop(sleeper.id);
-            assertTrue(sleeper.await(15_000));
+            assertTrue("stop did not end the job: " + sleeper.status(), sleeper.await(15_000));
             assertEquals("stopped", sleeper.status());
 
             ByteArrayOutputStream exported = new ByteArrayOutputStream();
             jobs.readFile("hello.sh", exported, 1024);
-            assertTrue(exported.toString("UTF-8").startsWith("echo"));
+            assertTrue("export was: " + exported.toString("UTF-8"), exported.toString("UTF-8").startsWith("echo"));
         } finally {
             jobs.stopAll();
             environment.reset();
