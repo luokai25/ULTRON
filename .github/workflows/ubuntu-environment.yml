@@ -95,10 +95,14 @@ jobs:
         if: failure()
         run: |
           # Annotations can be read without downloading the full log.
-          adb logcat -d -s UltronUbuntuTest TestRunner AndroidRuntime | tail -80 | cut -c32-600 > "$RUNNER_TEMP/tail.log" || true
-          if [ -s "$RUNNER_TEMP/tail.log" ]; then
-            echo "::error title=device log::$(sed 's/%/%25/g' "$RUNNER_TEMP/tail.log" | awk '{printf "%s%%0A", $0}')"
-          fi
+          adb logcat -d -s UltronUbuntuTest TestRunner AndroidRuntime | tr '\r' '\n' | cut -c32-600 \
+            | grep -vE "Get:[0-9]|Reading database|Selecting previously|Preparing to unpack|^I UltronUbuntuTest: (Unpacking|Setting up|Hit:)" > "$RUNNER_TEMP/device.log" || true
+          # GitHub keeps only about 4 KB per annotation, so send the failure first and then the last lines in pieces.
+          emit() { [ -s "$2" ] && echo "::error title=$1::$(head -c 3800 "$2" | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')" || true; }
+          grep -E "AssertionError|ComparisonFailure|expected|TestRunner: (failed|java|org)|dpkg:|^E |E: |proot|avc:|denied|rror" "$RUNNER_TEMP/device.log" | head -40 > "$RUNNER_TEMP/first.log" || true
+          tail -45 "$RUNNER_TEMP/device.log" > "$RUNNER_TEMP/last.log"
+          emit "why it failed" "$RUNNER_TEMP/first.log"
+          emit "last lines" "$RUNNER_TEMP/last.log"
           if [ -f apps/phone/android/build.log ]; then
             grep -E "error:|FAILURE|What went wrong" -A3 apps/phone/android/build.log | head -20 | while IFS= read -r line; do echo "::error::${line:0:600}"; done || true
           fi
