@@ -19,7 +19,6 @@ import java.io.File;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.util.HashMap;
 import java.util.Map;
 
 import app.ultron.mobile.ubuntu.UbuntuEnvironment;
@@ -52,25 +51,40 @@ public class UbuntuEnvironmentTest {
         assertTrue(command + " printed: " + output, output.contains(wanted));
     }
 
+    private void runSkillExamples(Map<String, byte[]> files) throws Exception {
+        java.util.regex.Pattern block = java.util.regex.Pattern.compile("(?ms)^```(bash|python)\\n(.*?)^```$");
+        int count = 0;
+        for (Map.Entry<String, byte[]> file : files.entrySet()) {
+            if (!file.getKey().startsWith("opt/ultron/skills/")) continue;
+            String skill = file.getKey().split("/")[3];
+            java.util.regex.Matcher match = block.matcher(new String(file.getValue(), StandardCharsets.UTF_8));
+            for (int number = 0; match.find(); number++, count++) {
+                boolean python = match.group(1).equals("python");
+                String path = "/root/workspace/skill-" + skill + "/example" + number + (python ? ".py" : ".sh");
+                jobs.writeFile(path, (python ? match.group(2) : "set -e\n" + match.group(2)).getBytes(StandardCharsets.UTF_8), false);
+                ok("cd /root/workspace/skill-" + skill + " && " + (python ? "python3 " : "bash ") + path);
+            }
+        }
+        assertTrue("expected many skill examples, ran " + count, count >= 15);
+    }
+
     @Test public void installsUbuntuAndDoesRealWork() throws Exception {
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         UbuntuEnvironment environment = new UbuntuEnvironment(new File(context.getFilesDir(), "ubuntu-test"),
             new File(context.getApplicationInfo().nativeLibraryDir));
         assertTrue("the APK must ship an executable proot", environment.engineAvailable());
-        Map<String, byte[]> files = new HashMap<>();
-        for (String[] pair : new String[][]{{"ultron-setup", "usr/local/bin/ultron-setup"}, {"ultron-tool", "usr/local/bin/ultron-tool"}}) {
-            try (InputStream input = context.getAssets().open("ubuntu/" + pair[0])) {
-                ByteArrayOutputStream output = new ByteArrayOutputStream();
-                byte[] buffer = new byte[4096];
-                int count;
-                while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
-                files.put(pair[1], output.toByteArray());
-            }
-        }
+        Map<String, byte[]> files = UbuntuAssets.files(context.getAssets());
+        UbuntuAssets.Image image = UbuntuAssets.image(context.getAssets(), Build.SUPPORTED_ABIS[0]);
+        assertTrue("this test APK must carry the built-in image", image != null);
         jobs = new UbuntuJobs(environment, (job, running) -> { });
         try {
-            environment.downloadAndInstall(Build.SUPPORTED_ABIS[0], files, (phase, done, total) -> { });
-            assertTrue(environment.isInstalled());
+            long started = System.currentTimeMillis();
+            try (InputStream input = context.getAssets().open(image.path)) {
+                environment.installImage(input, image.unpackedBytes, image.id, files, (phase, done, total) -> { });
+            }
+            Log.i("UltronUbuntuTest", "unpacked from the APK in " + (System.currentTimeMillis() - started) / 1000 + " s");
+            assertTrue(environment.isInstalled() && environment.toolkitReady());
+            assertEquals(image.id, environment.imageId());
             expect("id -u; . /etc/os-release; echo $VERSION_ID", "0\n24.04");
 
             jobs.writeFile("hello.sh", "echo \"written by the app: $1\"\n".getBytes(StandardCharsets.UTF_8), false);
@@ -82,8 +96,13 @@ public class UbuntuEnvironmentTest {
                 + " /proc/" + android.os.Process.myPid() + "/root" + secret.getAbsolutePath() + " 2>&1").output();
             assertFalse("Ubuntu must not read the app's private files", probe.contains("TOPSECRET"));
 
-            ok("apt-get update && apt-get install -y --no-install-recommends python3-minimal");
-            expect("python3 -c 'print(6*7)'", "42");
+            // Everything is preinstalled: no apt needed for real work.
+            expect("python3 -c 'import docx, openpyxl, pptx, reportlab, pandas, matplotlib; print(6*7)'", "42");
+            // Every example in every core skill must run on the device.
+            runSkillExamples(files);
+            expect("ultron-skill search website | head -3; ultron-skill list | tail -1", "library skills");
+            // And apt still works for anything extra.
+            ok("apt-get update && apt-get install -y --no-install-recommends tree && tree -L 1 / | head -3");
             expect("ultron-tool new double 'doubles a number' <<'T'\necho $(($1 * 2))\nT\ndouble 21", "42");
 
             UbuntuJobs.Job sleeper = jobs.start("sleep 300", null, 600_000);

@@ -45,6 +45,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import app.ultron.mobile.ubuntu.UbuntuEnvironment;
 import app.ultron.mobile.ubuntu.UbuntuJobs;
+import app.ultron.mobile.ubuntu.UbuntuSkills;
 
 /**
  * Ultron's Ubuntu, exposed to the app. Running a command or sending a file out of Ubuntu needs the owner's approval in a
@@ -65,6 +66,9 @@ public final class UltronUbuntuPlugin extends Plugin {
     private static final AtomicBoolean approvalPending = new AtomicBoolean();
     private static final ExecutorService work = Executors.newCachedThreadPool();
     private static final AtomicBoolean installing = new AtomicBoolean();
+    private static volatile int installPercent;
+    private static volatile String installError;
+    private static volatile UbuntuAssets.Image image;
 
     private interface Action { void run() throws Exception; }
 
@@ -82,20 +86,49 @@ public final class UltronUbuntuPlugin extends Plugin {
                 }
             });
         }
-        run(null, () -> environment.refreshFiles(scripts()));
+        image = UbuntuAssets.image(getContext().getAssets(), Build.SUPPORTED_ABIS[0]);
+        work.execute(() -> {
+            try {
+                environment.refreshFiles(UbuntuAssets.files(getContext().getAssets()));
+            } catch (IOException ignored) { /* the next install writes them again */ }
+            // Built in: set up on first start. A download-era install without the toolkit is upgraded, keeping /root.
+            boolean wanted = !environment.isInstalled() || (!environment.toolkitReady() && environment.imageId().isEmpty());
+            if (image != null && environment.engineAvailable() && wanted && installing.compareAndSet(false, true)) {
+                try { unpack(); } catch (Exception error) { installError = error.getMessage(); }
+            }
+        });
     }
 
-    private Map<String, byte[]> scripts() throws IOException {
-        Map<String, byte[]> files = new HashMap<>();
-        String[][] wanted = {{"ultron-setup", "usr/local/bin/ultron-setup"}, {"ultron-tool", "usr/local/bin/ultron-tool"}, {"GUIDE.md", "opt/ultron/GUIDE.md"}};
-        for (String[] pair : wanted) {
-            try (InputStream input = getContext().getAssets().open("ubuntu/" + pair[0])) {
-                ByteArrayOutputStream output = new ByteArrayOutputStream();
-                copy(input, output, 1024 * 1024);
-                files.put(pair[1], output.toByteArray());
+    /** Installs from the APK when the image is built in, otherwise downloads Ubuntu Base. Releases the install lock. */
+    private void unpack() throws Exception {
+        hold(1);
+        installError = null;
+        try {
+            if (jobs.running() > 0) throw new IOException("Stop running Ubuntu jobs before reinstalling.");
+            if (!environment.engineAvailable()) throw new IOException("This build does not include the Ubuntu engine for this processor.");
+            Map<String, byte[]> files = UbuntuAssets.files(getContext().getAssets());
+            UbuntuEnvironment.Progress progress = (phase, done, total) -> {
+                installPercent = total > 0 ? (int) Math.min(99, done * 100 / total) : 0;
+                JSObject event = new JSObject();
+                event.put("phase", phase);
+                event.put("done", done);
+                event.put("total", total);
+                notifyListeners("ubuntuProgress", event);
+            };
+            if (image == null) {
+                environment.downloadAndInstall(Build.SUPPORTED_ABIS[0], files, progress);
+            } else {
+                try (InputStream input = getContext().getAssets().open(image.path)) {
+                    environment.installImage(input, image.unpackedBytes, image.id, files, progress);
+                }
+                UltronUbuntuService.notify(getContext().getApplicationContext(), 7302, "Ubuntu is ready", "Ultron can now write and run code, make files and build tools.");
             }
+        } finally {
+            installPercent = 0;
+            installing.set(false);
+            hold(-1);
+            notifyListeners("ubuntuProgress", new JSObject().put("phase", "done").put("done", 0).put("total", 0));
         }
-        return files;
     }
 
     /** Runs blocking work off the bridge thread and turns any failure into a rejected call. */
@@ -116,58 +149,94 @@ public final class UltronUbuntuPlugin extends Plugin {
             result.put("engineAvailable", environment.engineAvailable());
             result.put("installed", environment.isInstalled());
             result.put("installing", installing.get());
+            result.put("installPercent", installPercent);
+            result.put("installError", installError == null ? "" : installError);
+            result.put("builtIn", image != null);
+            result.put("updateAvailable", image != null && environment.isInstalled() && !image.id.equals(environment.imageId()));
             result.put("toolkitReady", environment.toolkitReady());
             result.put("fullToolkitReady", environment.fullToolkitReady());
             result.put("version", UbuntuEnvironment.VERSION);
             result.put("runningJobs", jobs.running());
             result.put("trustMinutesLeft", Math.max(0, (trustedUntil - SystemClock.elapsedRealtime() + 59_999) / 60_000));
             result.put("freeBytes", getContext().getFilesDir().getUsableSpace());
-            JSArray tools = new JSArray();
-            // Ubuntu programs could replace these folders with links; the host must not follow them.
-            File home = new File(environment.rootfs(), "root");
-            File forge = new File(home, "tools");
-            File[] entries = Files.isDirectory(home.toPath(), LinkOption.NOFOLLOW_LINKS)
-                && Files.isDirectory(forge.toPath(), LinkOption.NOFOLLOW_LINKS) ? forge.listFiles() : null;
-            if (entries != null) {
-                java.util.Arrays.sort(entries);
-                for (File entry : entries) {
-                    File description = new File(entry, "description");
-                    if (tools.length() >= 50 || !entry.getName().matches("[a-z][a-z0-9-]{1,39}")
-                        || !Files.isDirectory(entry.toPath(), LinkOption.NOFOLLOW_LINKS)) continue;
-                    String text = "";
-                    if (Files.isRegularFile(description.toPath(), LinkOption.NOFOLLOW_LINKS) && description.length() < 2000) {
-                        text = new String(Files.readAllBytes(description.toPath()), StandardCharsets.UTF_8).trim();
-                    }
-                    tools.put(entry.getName() + (text.isEmpty() ? "" : ": " + text));
-                }
-            }
-            result.put("tools", tools);
+            result.put("tools", describeFolders("root/tools", "description"));
+            result.put("coreSkills", describeFolders("opt/ultron/skills", "SKILL.md"));
+            result.put("ownSkills", describeFolders("root/skills", "SKILL.md"));
+            result.put("library", new File(environment.rootfs(), "opt/ultron/library/INDEX.tsv").isFile());
             call.resolve(result);
         });
     }
 
-    /** Started only from the Settings button, so the owner has already chosen to download. */
+    /** "name: what it is for" for each tool or skill folder. */
+    private JSArray describeFolders(String relative, String file) throws IOException {
+        JSArray list = new JSArray();
+        File folder = environment.rootfs();
+        // Ubuntu programs could replace these folders with links; the host must not follow them.
+        for (String part : relative.split("/")) {
+            folder = new File(folder, part);
+            if (!Files.isDirectory(folder.toPath(), LinkOption.NOFOLLOW_LINKS)) return list;
+        }
+        File[] entries = folder.listFiles();
+        if (entries == null) return list;
+        java.util.Arrays.sort(entries);
+        for (File entry : entries) {
+            File about = new File(entry, file);
+            if (list.length() >= 50 || !entry.getName().matches(UbuntuSkills.NAME)
+                || !Files.isDirectory(entry.toPath(), LinkOption.NOFOLLOW_LINKS)) continue;
+            String text = "";
+            if (Files.isRegularFile(about.toPath(), LinkOption.NOFOLLOW_LINKS) && about.length() < 100_000) {
+                text = new String(Files.readAllBytes(about.toPath()), StandardCharsets.UTF_8);
+                if (file.endsWith(".md")) {
+                    java.util.regex.Matcher line = java.util.regex.Pattern.compile("(?m)^description: *(.*)$").matcher(text);
+                    text = line.find() ? line.group(1) : "";
+                }
+                text = text.trim();
+                if (text.length() > 160) text = text.substring(0, 160);
+            }
+            list.put(entry.getName() + (text.isEmpty() ? "" : ": " + text));
+        }
+        return list;
+    }
+
+    /** Reading skills changes nothing, so it needs no approval: a name returns the guide, a query searches the library. */
+    @PluginMethod
+    public void skill(PluginCall call) {
+        String name = call.getString("name", "");
+        String query = call.getString("search", "");
+        run(call, () -> {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            if (name.isEmpty()) {
+                if (query.trim().isEmpty() || query.length() > 200) throw new IOException("Give a skill name or a few search words.");
+                jobs.readFile("/opt/ultron/library/INDEX.tsv", output, 4 * 1024 * 1024);
+                java.util.List<String> found = UbuntuSkills.search(new String(output.toByteArray(), StandardCharsets.UTF_8), query, 15);
+                call.resolve(new JSObject().put("content", found.isEmpty() ? "No library skill matched." : String.join("\n", found)));
+                return;
+            }
+            if (!name.matches(UbuntuSkills.NAME)) throw new IOException("Skill names are lowercase letters, digits and dashes.");
+            for (String folder : new String[]{"/root/skills/", "/opt/ultron/skills/", "/opt/ultron/library/"}) {
+                try {
+                    output.reset();
+                    jobs.readFile(folder + name + "/SKILL.md", output, 256 * 1024);
+                    call.resolve(new JSObject().put("content", new String(output.toByteArray(), StandardCharsets.UTF_8))
+                        .put("thirdParty", folder.endsWith("library/")));
+                    return;
+                } catch (IOException notThere) { /* try the next place */ }
+            }
+            throw new IOException("No skill named " + name + ".");
+        });
+    }
+
+    /** From the Settings button: install, update or repair. Files, tools and skills in /root are kept. */
     @PluginMethod
     public void install(PluginCall call) {
-        if (!installing.compareAndSet(false, true)) { call.reject("Ubuntu is already being installed."); return; }
-        hold(1);
+        if (!installing.compareAndSet(false, true)) { call.reject("Ubuntu is already being set up."); return; }
         work.execute(() -> {
             try {
-                if (jobs.running() > 0) throw new IOException("Stop running Ubuntu jobs before reinstalling.");
-                if (!environment.engineAvailable()) throw new IOException("This build does not include the Ubuntu engine for this processor.");
-                environment.downloadAndInstall(Build.SUPPORTED_ABIS[0], scripts(), (phase, done, total) -> {
-                    JSObject event = new JSObject();
-                    event.put("phase", phase);
-                    event.put("done", done);
-                    event.put("total", total);
-                    notifyListeners("ubuntuProgress", event);
-                });
+                unpack();
                 call.resolve(new JSObject().put("installed", true));
             } catch (Exception error) {
+                installError = error.getMessage();
                 call.reject(error.getMessage() == null ? "Ubuntu could not be installed." : error.getMessage());
-            } finally {
-                installing.set(false);
-                hold(-1);
             }
         });
     }
@@ -377,12 +446,20 @@ public final class UltronUbuntuPlugin extends Plugin {
         call.resolve();
     }
 
+    /** Back to factory: everything in Ubuntu goes, and a built-in image is unpacked again. */
     @PluginMethod
     public void reset(PluginCall call) {
-        confirm(call, "Delete Ubuntu?", "This deletes Ubuntu and everything inside it, including files and tools Ultron made there.", "Delete", null, () -> {
-            jobs.stopAll();
-            trustedUntil = 0;
-            environment.reset();
+        confirm(call, "Reset Ubuntu?", "This deletes every file, tool, skill and package added inside Ultron's Ubuntu.", "Reset", null, () -> {
+            if (!installing.compareAndSet(false, true)) throw new IOException("Ubuntu is being set up. Try again shortly.");
+            try {
+                jobs.stopAll();
+                trustedUntil = 0;
+                environment.reset();
+            } catch (IOException error) {
+                installing.set(false);
+                throw error;
+            }
+            if (image != null) unpack(); else installing.set(false);
             call.resolve(new JSObject().put("approved", true));
         });
     }

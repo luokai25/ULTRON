@@ -2,8 +2,8 @@
 # Installs Ultron's toolkit inside Ubuntu. Safe to run again: it resumes an interrupted install.
 set -eo pipefail
 profile="${1:-core}"
-core="python3 python3-pip python3-venv python3-requests python3-bs4 python3-lxml python3-yaml python3-pil python3-openpyxl python3-docx python3-reportlab python3-pandas python3-matplotlib git curl wget ca-certificates zip unzip xz-utils jq file sqlite3 procps less nano poppler-utils"
-full="build-essential nodejs npm ffmpeg imagemagick pandoc"
+core=$(grep -vE '^\s*(#|$)' /opt/ultron/packages.txt | tr '\n' ' ')
+full="build-essential"
 case "$profile" in
   core) packages="$core" ;;
   full) packages="$core $full" ;;

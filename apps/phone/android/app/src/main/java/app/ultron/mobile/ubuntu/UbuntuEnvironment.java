@@ -19,6 +19,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.zip.GZIPInputStream;
 
+import org.tukaani.xz.XZInputStream;
+
 /**
  * Ultron's Ubuntu: an official Ubuntu Base root filesystem in the app's private storage, run with proot.
  * Plain Java with no Android types, so the same code is exercised by tests on a desktop machine.
@@ -46,6 +48,16 @@ public final class UbuntuEnvironment {
     public boolean engineAvailable() { return proot().canExecute() && loader().canExecute(); }
     public boolean isInstalled() { return marker().isFile(); }
     public boolean toolkitReady() { return isInstalled() && new File(rootfs(), "var/lib/ultron/toolkit-core").isFile(); }
+    /** Id of the built-in image this installation came from; empty when it was downloaded. */
+    public String imageId() {
+        try {
+            for (String line : new String(Files.readAllBytes(marker().toPath()), StandardCharsets.UTF_8).split("\n")) {
+                if (line.startsWith("image ")) return line.substring(6).trim();
+            }
+        } catch (IOException notInstalled) { /* no marker */ }
+        return "";
+    }
+
     public boolean fullToolkitReady() { return isInstalled() && new File(rootfs(), "var/lib/ultron/toolkit-full").isFile(); }
 
     public static String assetName(String abi) {
@@ -118,16 +130,48 @@ public final class UbuntuEnvironment {
         }
     }
 
-    /** Installs from a .tar.gz. A previous installation is replaced only after the new one is complete, and /root is kept. */
-    public synchronized void install(File tarGz, Map<String, byte[]> files, Progress progress) throws IOException {
+    /** Installs a downloaded .tar.gz. */
+    public void install(File tarGz, Map<String, byte[]> files, Progress progress) throws IOException {
+        try (InputStream input = new GZIPInputStream(new BufferedInputStream(new FileInputStream(tarGz), 64 * 1024), 64 * 1024)) {
+            install(input, 0, "", files, progress);
+        }
+    }
+
+    /**
+     * Unpacks the image that ships inside the APK (.tar.xz), so no download is needed.
+     * unpackedBytes is used for the space check and for progress.
+     */
+    public void installImage(InputStream xz, long unpackedBytes, String imageId, Map<String, byte[]> files, Progress progress) throws IOException {
+        if (!base.isDirectory() && !base.mkdirs()) throw new IOException("Could not create the Ubuntu directory.");
+        long needed = unpackedBytes + 300L * 1024 * 1024;
+        if (base.getUsableSpace() < needed) {
+            throw new IOException("Ubuntu needs about " + (needed / 1024 / 1024) + " MB of free storage.");
+        }
+        // The image is compressed with a 16 MB dictionary; refuse anything that would need far more memory.
+        try (InputStream input = new XZInputStream(new BufferedInputStream(xz, 64 * 1024), 64 * 1024)) {
+            install(input, unpackedBytes, imageId, files, progress);
+        }
+    }
+
+    /** A previous installation is replaced only after the new one is complete, and /root is kept. */
+    private synchronized void install(InputStream tar, long expected, String imageId, Map<String, byte[]> files, Progress progress) throws IOException {
         File staging = new File(base, "rootfs.staging");
         File backup = new File(base, "rootfs.backup");
         deleteTree(staging);
         deleteTree(backup);
-        progress.update("unpack", 0, 0);
-        try (InputStream input = new GZIPInputStream(new BufferedInputStream(new FileInputStream(tarGz), 64 * 1024), 64 * 1024)) {
-            TarExtractor.extract(input, staging);
-        }
+        progress.update("unpack", 0, expected);
+        TarExtractor.extract(new java.io.FilterInputStream(tar) {
+            private long done, reported;
+
+            @Override public int read(byte[] buffer, int offset, int length) throws IOException {
+                int count = in.read(buffer, offset, length);
+                if (count > 0 && (done += count) - reported > 8 * 1024 * 1024) {
+                    reported = done;
+                    progress.update("unpack", done, expected);
+                }
+                return count;
+            }
+        }, staging);
         if (!new File(staging, "usr/bin/bash").isFile()) throw new IOException("The archive is not an Ubuntu root filesystem.");
         progress.update("configure", 0, 0);
         configure(staging, files);
@@ -146,7 +190,7 @@ public final class UbuntuEnvironment {
             }
             deleteTree(backup);
         }
-        Files.write(marker().toPath(), ("ubuntu " + VERSION + "\n").getBytes(StandardCharsets.UTF_8));
+        Files.write(marker().toPath(), ("ubuntu " + VERSION + "\n" + (imageId.isEmpty() ? "" : "image " + imageId + "\n")).getBytes(StandardCharsets.UTF_8));
     }
 
     private void configure(File root, Map<String, byte[]> files) throws IOException {
@@ -169,7 +213,7 @@ public final class UbuntuEnvironment {
         if (group.isFile() && groups.length() > 0) {
             try (OutputStream output = new FileOutputStream(group, true)) { output.write(groups.toString().getBytes(StandardCharsets.UTF_8)); }
         }
-        for (String dir : new String[]{"root/workspace", "root/inbox", "root/outbox", "root/tools", "var/lib/ultron", "tmp"}) {
+        for (String dir : new String[]{"root/workspace", "root/inbox", "root/outbox", "root/tools", "root/skills", "var/lib/ultron", "tmp"}) {
             Files.createDirectories(new File(root, dir).toPath());
         }
         writeFiles(root, files);

@@ -1,0 +1,47 @@
+name: Ubuntu Image
+
+# Builds the Ubuntu system that ships inside the APK. Called by the release and device-test workflows.
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        description: "arm64 (phones) or amd64 (emulator)"
+        required: true
+        type: string
+      runner:
+        description: "A runner of the same architecture"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Build ${{ inputs.arch }} Ubuntu image
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # Rebuilt when its inputs change, and monthly so Ubuntu's security updates are picked up.
+      - name: Current month
+        id: date
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: apps/phone/android/rootfs-assets
+          key: ubuntu-image-${{ inputs.arch }}-${{ steps.date.outputs.month }}-${{ hashFiles('apps/phone/android/tools/build_rootfs.sh', 'apps/phone/android/tools/pack_skills.py', 'apps/phone/android/app/src/main/assets/ubuntu/packages.txt') }}
+      - name: Build the image
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo bash apps/phone/android/tools/build_rootfs.sh apps/phone/android/rootfs-assets ${{ inputs.arch }}
+      - name: Show size
+        run: ls -l apps/phone/android/rootfs-assets/ubuntu-rootfs && cat apps/phone/android/rootfs-assets/ubuntu-rootfs/*.size
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-image-${{ inputs.arch }}
+          path: apps/phone/android/rootfs-assets
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error

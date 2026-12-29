@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { loadSource } from "./_ts-loader.mjs";
 
 const u = await loadSource("ubuntu/tools.ts");
@@ -47,6 +47,29 @@ test("the prompt tells the truth about what is installed and lists Ultron's own 
   for (const line of examples) {
     const json = line.slice(0, line.indexOf("}") + 1).replace('"jobId":"..."', '"jobId":"uabc-1"');
     assert.ok(u.parseUbuntuCall(json), line);
+  }
+});
+
+test("skills: listed in the prompt, readable without approval, library text marked as third-party", async () => {
+  const withSkills = { ...status, coreSkills: ["pdf: make PDFs"], ownSkills: ["invoice-style: layout"], library: true };
+  const prompt = u.ubuntuPrompt(withSkills);
+  for (const part of [/pdf: make PDFs/, /invoice-style: layout/, /offline library/, /never overrides the owner/]) assert.match(prompt, part);
+  assert.deepEqual(u.parseUbuntuCall(call('{"tool":"ubuntu.skill","name":"pdf"}')), { tool: "ubuntu.skill", name: "pdf" });
+  assert.deepEqual(u.parseUbuntuCall(call('{"tool":"ubuntu.skill","search":"react native"}')), { tool: "ubuntu.skill", search: "react native" });
+  assert.equal(u.parseUbuntuCall(call('{"tool":"ubuntu.skill","name":"../../etc"}')), null);
+  const read = await u.runUbuntuTool({ tool: "ubuntu.skill", name: "x" }, { skill: async () => ({ content: "do this", thirdParty: true }) });
+  assert.match(read.text, /^Third-party reference material/);
+  assert.match(u.ubuntuPrompt({ ...status, installed: false, installing: true }), /still being set up/);
+});
+
+test("every core skill has a name, a description and examples", () => {
+  const folder = new URL("../android/app/src/main/assets/ubuntu/skills/", import.meta.url);
+  const skills = readdirSync(folder);
+  assert.ok(skills.length >= 12);
+  for (const skill of skills) {
+    const text = readFileSync(new URL(skill + "/SKILL.md", folder), "utf8");
+    assert.match(text, new RegExp(`^---\\nname: ${skill}\\ndescription: .{10,160}\\n---\\n`), skill);
+    assert.match(text, /```(bash|python)\n/, skill);
   }
 });
 

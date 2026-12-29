@@ -1,0 +1,47 @@
+#!/bin/bash
+# Ultron's skills: how-to guides. Core ones ship with the app, his own live in /root/skills, and the offline
+# library holds thousands of third-party guides to search.
+OWN=/root/skills
+CORE=/opt/ultron/skills
+LIBRARY=/opt/ultron/library
+die() { echo "ultron-skill: $*" >&2; exit 1; }
+valid() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,79}$ ]] || die "skill names are lowercase letters, digits and dashes"; }
+describe() { sed -n 's/^description: *//p' "$1" | head -n 1; }
+find_skill() {
+  for dir in "$OWN" "$CORE" "$LIBRARY"; do
+    [ -f "$dir/$1/SKILL.md" ] && { echo "$dir/$1/SKILL.md"; return 0; }
+  done
+  return 1
+}
+case "${1:-list}" in
+  list)
+    for dir in "$CORE" "$OWN"; do
+      for file in "$dir"/*/SKILL.md; do
+        [ -f "$file" ] && printf '%s - %s\n' "$(basename "$(dirname "$file")")" "$(describe "$file")"
+      done
+    done
+    [ -f "$LIBRARY/INDEX.tsv" ] && echo "Plus $(wc -l < "$LIBRARY/INDEX.tsv") library skills: ultron-skill search WORDS"
+    ;;
+  search)
+    shift; [ $# -gt 0 ] || die "usage: ultron-skill search WORDS"
+    [ -f "$LIBRARY/INDEX.tsv" ] || die "the library is not part of this install"
+    matches=$(cat "$LIBRARY/INDEX.tsv")
+    for word in "$@"; do matches=$(grep -iF -- "$word" <<<"$matches"); done
+    [ -n "$matches" ] || die "nothing matched; try fewer words"
+    head -n 20 <<<"$matches" | sed 's/\t/ - /'
+    ;;
+  show)
+    valid "${2:-}"; file=$(find_skill "$2") || die "no skill named $2"; cat "$file" ;;
+  new)
+    name="${2:-}"; description="${3:-}"; source="${4:--}"
+    valid "$name"
+    [ -n "$description" ] || die 'usage: ultron-skill new NAME "when to use it" [file]  (or text on stdin)'
+    body=$(cat -- "$source") || die "could not read the text"
+    [ -n "$body" ] || die "the skill is empty"
+    mkdir -p "$OWN/$name"
+    printf -- '---\nname: %s\ndescription: %s\n---\n%s\n' "$name" "$(head -n 1 <<<"$description")" "$body" > "$OWN/$name/SKILL.md"
+    echo "Skill '$name' saved."
+    ;;
+  remove) valid "${2:-}"; [ -d "$OWN/$2" ] || die "only your own skills can be removed"; rm -rf -- "${OWN:?}/$2"; echo "Removed $2." ;;
+  *) die "usage: ultron-skill list|search|show|new|remove" ;;
+esac

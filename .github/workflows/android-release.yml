@@ -39,8 +39,15 @@ env:
   WORKDIR: apps/phone
 
 jobs:
+  ubuntu-image:
+    uses: ./.github/workflows/ubuntu-image.yml
+    with:
+      arch: arm64
+      runner: ubuntu-24.04-arm
+
   release:
     name: Build signed APK and publish release
+    needs: ubuntu-image
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -160,6 +167,12 @@ jobs:
           echo "signed=true" >> "$GITHUB_OUTPUT"
           echo "path=$RUNNER_TEMP/release.keystore" >> "$GITHUB_OUTPUT"
 
+      - name: Add the built-in Ubuntu image
+        uses: actions/download-artifact@v4
+        with:
+          name: ubuntu-image-arm64
+          path: ${{ env.WORKDIR }}/android/rootfs-assets
+
       - name: Build release APK
         working-directory: ${{ env.WORKDIR }}/android
         env:
@@ -229,6 +242,9 @@ jobs:
             unzip -l "$APK" | grep -q "lib/$ABI/libproot.so"
             unzip -l "$APK" | grep -q "lib/$ABI/libproot-loader.so"
           done
+          # The built-in Ubuntu must be inside, stored as-is.
+          unzip -l "$APK" | grep -q "assets/ubuntu-rootfs/arm64-v8a.txz"
+          unzip -l "$APK" | grep -q "assets/ubuntu/skills/documents/SKILL.md"
 
           SIZE=$(stat -c%s "$APK")
           echo "APK size: $SIZE bytes"
@@ -299,7 +315,7 @@ jobs:
           adb start-server
           "$EMULATOR" -avd "$AVD_NAME" -no-window -no-audio -no-boot-anim \
             -gpu swiftshader_indirect -no-snapshot-load -no-snapshot-save -wipe-data \
-            -verbose > "$RUNNER_TEMP/ultron-emulator.log" 2>&1 &
+            -partition-size 4096 -verbose > "$RUNNER_TEMP/ultron-emulator.log" 2>&1 &
           EMULATOR_PID=$!
           cleanup() {
             adb emu kill >/dev/null 2>&1 || true
@@ -372,6 +388,7 @@ jobs:
             -x "android/.gradle/*" \
             -x "android/build/*" \
             -x "android/app/build/*" \
+            -x "android/rootfs-assets/*" \
             -x "android/app/.cxx/*" \
             -x "android/app/.externalNativeBuild/*" \
             -x "android/local.properties" \

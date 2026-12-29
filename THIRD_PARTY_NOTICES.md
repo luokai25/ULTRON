@@ -36,4 +36,8 @@ bundled unmodified and keeps its own licence.
 
 ## proot and talloc
 
-The APK includes [proot](https://github.com/termux/proot) (GPL-2.0-or-later), built unmodified from a pinned commit as a separate program, and statically links [talloc](https://talloc.samba.org/) (LGPL-3.0-or-later). Sources and the exact build steps are in `apps/phone/android/tools/build_proot.sh`. Ubuntu Base is downloaded from Canonical on the user's request and is not redistributed in the APK.
+The APK includes [proot](https://github.com/termux/proot) (GPL-2.0-or-later), built unmodified from a pinned commit as a separate program, and statically links [talloc](https://talloc.samba.org/) (LGPL-3.0-or-later). Sources and the exact build steps are in `apps/phone/android/tools/build_proot.sh`. 
+
+## Built-in Ubuntu image
+
+The release APK redistributes unmodified Ubuntu 24.04 packages (the list is in `apps/phone/android/app/src/main/assets/ubuntu/packages.txt`), each under its own licence, including GPL and LGPL software. Their copyright files are in `/usr/share/doc/*/copyright` inside Ubuntu, and their sources are available from the Ubuntu archive (`apt-get source <package>`). Some graphics driver files that cannot be used inside the app are removed. The image also carries python-pptx (MIT) and the skills library, whose upstream sources and licences are listed in `/opt/ultron/library/SOURCES.md`. [XZ for Java](https://tukaani.org/xz/java.html) (0BSD / public domain) unpacks it.

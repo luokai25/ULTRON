@@ -8,6 +8,7 @@ on:
     paths:
       - "apps/phone/android/**"
       - ".github/workflows/ubuntu-environment.yml"
+      - ".github/workflows/ubuntu-image.yml"
   workflow_dispatch:
 
 concurrency:
@@ -18,8 +19,15 @@ permissions:
   contents: read
 
 jobs:
+  ubuntu-image:
+    uses: ./.github/workflows/ubuntu-image.yml
+    with:
+      arch: amd64
+      runner: ubuntu-latest
+
   device-test:
     name: Run Ubuntu on an Android emulator
+    needs: ubuntu-image
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
@@ -58,6 +66,11 @@ jobs:
           npx cap sync android
           python3 -m pip install --quiet --disable-pip-version-check pillow
           cd android && python3 tools/generate_assets.py
+      - name: Add the built-in Ubuntu image
+        uses: actions/download-artifact@v4
+        with:
+          name: ubuntu-image-amd64
+          path: apps/phone/android/rootfs-assets
       - name: Build the app and its test
         working-directory: apps/phone/android
         run: |
@@ -68,6 +81,7 @@ jobs:
             unzip -l "$APK" | grep "lib/$ABI/libproot.so"
             unzip -l "$APK" | grep "lib/$ABI/libproot-loader.so"
           done
+          unzip -l "$APK" | grep "assets/ubuntu-rootfs/x86_64.txz"
       - name: Start the emulator
         run: |
           set -euo pipefail
