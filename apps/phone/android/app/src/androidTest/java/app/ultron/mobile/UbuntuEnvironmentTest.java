@@ -91,6 +91,11 @@ public class UbuntuEnvironmentTest {
             jobs.stop(sleeper.id);
             assertTrue("stop did not end the job: " + sleeper.status(), sleeper.await(15_000));
             assertEquals("stopped", sleeper.status());
+            expect("sleep 2; n=0; for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q '^sleep 30[0]' && n=$((n+1)); done; echo left=$n", "left=0");
+
+            UbuntuJobs.Job slow = jobs.start("sleep 301", null, 3000);
+            assertTrue("timeout did not end the job: " + slow.status(), slow.await(20_000));
+            assertEquals("timed_out", slow.status());
 
             ByteArrayOutputStream exported = new ByteArrayOutputStream();
             jobs.readFile("hello.sh", exported, 1024);

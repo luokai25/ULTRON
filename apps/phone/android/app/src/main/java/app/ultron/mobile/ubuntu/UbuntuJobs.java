@@ -31,7 +31,7 @@ public final class UbuntuJobs {
         private volatile String status = "running";
         private volatile int exitCode = -1;
         private volatile long endedAt;
-        private volatile Process process;
+        private volatile UbuntuEnvironment.Running run;
         private volatile String stopReason;
         private final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
 
@@ -100,15 +100,14 @@ public final class UbuntuJobs {
             argv.add("/bin/bash");
             argv.add("-lc");
             argv.add(command);
-            ProcessBuilder builder = environment.process(workdir, argv);
-            builder.redirectErrorStream(true);
-            job.process = builder.start();
+            job.run = environment.start(workdir, argv, true);
             jobs.put(job.id, job);
         }
-        try { job.process.getOutputStream().close(); } catch (IOException ignored) { }
+        final Process process = job.run.process;
+        try { process.getOutputStream().close(); } catch (IOException ignored) { }
         Thread reader = new Thread(() -> {
             byte[] buffer = new byte[4096];
-            try (InputStream input = job.process.getInputStream()) {
+            try (InputStream input = process.getInputStream()) {
                 int count;
                 while ((count = input.read(buffer)) != -1) job.append(buffer, count);
             } catch (IOException ignored) { }
@@ -116,16 +115,17 @@ public final class UbuntuJobs {
         reader.start();
         new Thread(() -> {
             try {
-                if (!job.process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+                if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
                     job.stopReason = "timed_out";
-                    kill(job.process);
+                    job.run.kill();
                 }
-                job.exitCode = job.process.waitFor();
+                job.exitCode = process.waitFor();
                 reader.join(2000);
             } catch (InterruptedException interrupted) {
                 job.stopReason = "stopped";
-                kill(job.process);
+                job.run.kill();
             }
+            job.run.release();
             job.endedAt = System.currentTimeMillis();
             job.status = job.stopReason != null ? job.stopReason : job.exitCode == 0 ? "succeeded" : "failed";
             job.done.countDown();
@@ -139,22 +139,11 @@ public final class UbuntuJobs {
         Job job = get(id);
         if (job == null || !job.status.equals("running")) return false;
         job.stopReason = "stopped";
-        kill(job.process);
+        job.run.kill();
         return true;
     }
 
     public void stopAll() { for (Job job : list()) stop(job.id); }
-
-    /** SIGTERM lets proot clean up its children; SIGKILL follows if it does not exit. */
-    private static void kill(Process process) {
-        process.destroy();
-        try {
-            if (!process.waitFor(2, TimeUnit.SECONDS)) process.destroyForcibly();
-        } catch (InterruptedException interrupted) {
-            process.destroyForcibly();
-            Thread.currentThread().interrupt();
-        }
-    }
 
     // ---------------------------------------------------------------- files
 
@@ -171,14 +160,15 @@ public final class UbuntuJobs {
         argv.add("sh");
         argv.add(UbuntuEnvironment.guestPath(path));
         ByteArrayOutputStream errors = new ByteArrayOutputStream();
-        Process process = environment.process("/", argv).redirectErrorStream(true).start();
+        UbuntuEnvironment.Running run = environment.start("/", argv, true);
+        Process process = run.process;
         Thread drain = drain(process.getInputStream(), errors, 4096);
         try (OutputStream input = process.getOutputStream()) {
             byte[] buffer = new byte[64 * 1024];
             int count;
             while ((count = content.read(buffer)) != -1) input.write(buffer, 0, count);
         }
-        finish(process, drain, errors);
+        finish(run, drain, errors);
     }
 
     /** Streams a file (or a directory listing) from Ubuntu into output, refusing more than maxBytes. */
@@ -189,7 +179,8 @@ public final class UbuntuJobs {
         argv.add("if [ -d \"$1\" ]; then ls -la -- \"$1\"; elif [ -f \"$1\" ]; then cat -- \"$1\"; else echo \"No such file: $1\" >&2; exit 1; fi");
         argv.add("sh");
         argv.add(UbuntuEnvironment.guestPath(path));
-        Process process = environment.process("/", argv).start();
+        UbuntuEnvironment.Running run = environment.start("/", argv, false);
+        Process process = run.process;
         ByteArrayOutputStream errors = new ByteArrayOutputStream();
         Thread drain = drain(process.getErrorStream(), errors, 4096);
         process.getOutputStream().close();
@@ -200,13 +191,14 @@ public final class UbuntuJobs {
             while ((count = input.read(buffer)) != -1) {
                 total += count;
                 if (total > maxBytes) {
-                    kill(process);
+                    run.kill();
+                    run.release();
                     throw new IOException("The file is larger than " + (maxBytes / 1024) + " KB.");
                 }
                 output.write(buffer, 0, count);
             }
         }
-        finish(process, drain, errors);
+        finish(run, drain, errors);
         return total;
     }
 
@@ -222,11 +214,12 @@ public final class UbuntuJobs {
         return thread;
     }
 
-    private static void finish(Process process, Thread drain, ByteArrayOutputStream errors) throws Exception {
-        if (!process.waitFor(5, TimeUnit.MINUTES)) {
-            kill(process);
-            throw new IOException("The file operation timed out.");
-        }
+    private static void finish(UbuntuEnvironment.Running run, Thread drain, ByteArrayOutputStream errors) throws Exception {
+        Process process = run.process;
+        boolean ended = process.waitFor(5, TimeUnit.MINUTES);
+        if (!ended) run.kill();
+        run.release();
+        if (!ended) throw new IOException("The file operation timed out.");
         drain.join(2000);
         if (process.exitValue() != 0) throw new IOException(new String(errors.toByteArray(), StandardCharsets.UTF_8).trim());
     }

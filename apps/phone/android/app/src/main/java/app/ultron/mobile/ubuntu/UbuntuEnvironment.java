@@ -219,14 +219,60 @@ public final class UbuntuEnvironment {
 
     // ---------------------------------------------------------------- running
 
-    /** A process inside Ubuntu that runs argv directly (no shell quoting involved). */
-    public ProcessBuilder process(String workdir, List<String> command) throws IOException {
+    /**
+     * A process running inside Ubuntu, with its Linux process id so it can really be stopped: on Android,
+     * Process.destroy() and destroyForcibly() only send SIGTERM, which proot ignores.
+     */
+    public static final class Running {
+        public final Process process;
+        private final File pidFile;
+
+        private Running(Process process, File pidFile) {
+            this.process = process;
+            this.pidFile = pidFile;
+        }
+
+        /** SIGKILL ends proot, and the kernel then ends everything it was tracing. */
+        public void kill() {
+            try {
+                for (int attempt = 0; attempt < 50 && process.isAlive(); attempt++) {
+                    String pid = pidFile.isFile() ? new String(Files.readAllBytes(pidFile.toPath()), StandardCharsets.US_ASCII).trim() : "";
+                    if (pid.matches("[1-9][0-9]*")) {
+                        new ProcessBuilder(shell(), "-c", "kill -9 " + pid).start().waitFor();
+                        process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
+                        break;
+                    }
+                    Thread.sleep(20); // still starting
+                }
+            } catch (IOException failed) {
+                process.destroy();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        public void release() {
+            //noinspection ResultOfMethodCallIgnored
+            pidFile.delete();
+        }
+    }
+
+    private static String shell() { return new File("/system/bin/sh").canExecute() ? "/system/bin/sh" : "/bin/sh"; }
+
+    /** Runs argv directly inside Ubuntu (no shell quoting involved). */
+    public Running start(String workdir, List<String> command, boolean mergeErrors) throws IOException {
         if (!isInstalled()) throw new IOException("Ubuntu is not installed yet. Install it in Settings.");
         if (!engineAvailable()) throw new IOException("This build does not include the Ubuntu engine for this processor.");
         File root = rootfs();
         File tmp = new File(base, "proot-tmp");
         Files.createDirectories(tmp.toPath());
+        File pidFile = File.createTempFile("pid-", "", tmp);
         List<String> argv = new ArrayList<>();
+        // The shell records its process id and then becomes proot, which keeps the same id.
+        argv.add(shell());
+        argv.add("-c");
+        argv.add("echo $$ > \"$0\" && exec \"$@\"");
+        argv.add(pidFile.getAbsolutePath());
         argv.add(proot().getAbsolutePath());
         argv.add("--kill-on-exit");
         argv.add("--link2symlink");
@@ -261,7 +307,8 @@ public final class UbuntuEnvironment {
         builder.environment().clear();
         builder.environment().put("PROOT_LOADER", loader().getAbsolutePath());
         builder.environment().put("PROOT_TMP_DIR", tmp.getAbsolutePath());
-        return builder;
+        builder.redirectErrorStream(mergeErrors);
+        return new Running(builder.start(), pidFile);
     }
 
     /** Android hides some /proc files from apps; common Linux tools expect them. */
