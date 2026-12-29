@@ -36,6 +36,12 @@ jobs:
       - name: Build the image
         if: steps.cache.outputs.cache-hit != 'true'
         run: sudo bash apps/phone/android/tools/build_rootfs.sh apps/phone/android/rootfs-assets ${{ inputs.arch }}
+      # Every skill example runs inside the exact image that will ship, on the processor it ships for.
+      - name: Run every skill inside the image
+        run: |
+          abi=$([ "${{ inputs.arch }}" = arm64 ] && echo arm64-v8a || echo x86_64)
+          sudo apt-get install -y -qq gcc make >/dev/null
+          bash apps/phone/android/tools/check_rootfs.sh "apps/phone/android/rootfs-assets/ubuntu-rootfs/$abi.txz"
       - name: Show size
         run: ls -l apps/phone/android/rootfs-assets/ubuntu-rootfs && cat apps/phone/android/rootfs-assets/ubuntu-rootfs/*.size
       - uses: actions/upload-artifact@v4

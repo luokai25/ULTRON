@@ -51,9 +51,15 @@ public class UbuntuEnvironmentTest {
         assertTrue(command + " printed: " + output, output.contains(wanted));
     }
 
+    private void diagnose(String command) throws Exception {
+        String output = run(command).output();
+        for (String line : output.split("\n")) if (!line.trim().isEmpty()) Log.e("UltronUbuntuTest", "DIAG " + line);
+    }
+
     private void runSkillExamples(Map<String, byte[]> files) throws Exception {
         java.util.regex.Pattern block = java.util.regex.Pattern.compile("(?ms)^```(bash|python)\\n(.*?)^```$");
         int count = 0;
+        StringBuilder failures = new StringBuilder();
         for (Map.Entry<String, byte[]> file : files.entrySet()) {
             if (!file.getKey().startsWith("opt/ultron/skills/")) continue;
             String skill = file.getKey().split("/")[3];
@@ -62,10 +68,24 @@ public class UbuntuEnvironmentTest {
                 boolean python = match.group(1).equals("python");
                 String path = "/root/workspace/skill-" + skill + "/example" + number + (python ? ".py" : ".sh");
                 jobs.writeFile(path, (python ? match.group(2) : "set -e\n" + match.group(2)).getBytes(StandardCharsets.UTF_8), false);
-                ok("cd /root/workspace/skill-" + skill + " && " + (python ? "python3 " : "bash ") + path);
+                // Run them all, so one report shows every example that does not work on a device.
+                UbuntuJobs.Job job = run("cd /root/workspace/skill-" + skill + " && " + (python ? "python3 " : "bash ") + path);
+                if (!job.status().equals("succeeded")) {
+                    String output = job.output();
+                    String tail = output.substring(Math.max(0, output.length() - 300)).replace('\n', ' ');
+                    Log.e("UltronUbuntuTest", "SKILLFAIL " + skill + " " + number + ": " + tail);
+                    failures.append(skill).append(' ').append(number).append("; ");
+                }
             }
         }
         assertTrue("expected many skill examples, ran " + count, count >= 15);
+        if (failures.length() > 0) {
+            diagnose("pandoc --version | head -1; cd /tmp; echo '# a' > a.md; pandoc a.md -t html; echo rc=$?");
+            diagnose("cd /tmp; pandoc +RTS -V0 -RTS a.md -t html; echo rc=$?");
+            diagnose("apt-get update -qq && apt-get install -y -qq strace >/dev/null; cd /tmp; strace -f -o s.txt pandoc a.md -t html >/dev/null 2>&1; "
+                + "grep -E 'SIGSYS|ENOSYS|EPERM|EACCES|epoll|eventfd|timer' s.txt | grep -v resumed | head -12");
+        }
+        assertEquals("skill examples that failed on the device", "", failures.toString());
     }
 
     @Test public void installsUbuntuAndDoesRealWork() throws Exception {
