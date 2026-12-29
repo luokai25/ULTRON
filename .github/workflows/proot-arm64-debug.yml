@@ -1,0 +1,59 @@
+name: proot arm64 debug
+
+# Temporary: finds why programs crash under proot on arm64.
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/proot-arm64-debug.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  ndk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build proot with the Android compiler, statically so it can run on an arm64 Linux runner
+        run: |
+          set -euo pipefail
+          BIN=$(ls -d "$ANDROID_HOME"/ndk/2[6-9]*/toolchains/llvm/prebuilt/linux-x86_64/bin | tail -1)
+          printf '#!/bin/sh\nexec "%s/aarch64-linux-android26-clang" -static "$@"\n' "$BIN" > cc-static
+          chmod +x cc-static
+          AR="$BIN/llvm-ar" bash apps/phone/android/tools/build_proot.sh ndk "$PWD/cc-static" "$BIN/llvm-strip" "$BIN/llvm-objcopy" "$BIN/llvm-objdump" 2>&1 | tail -15
+      - uses: actions/upload-artifact@v4
+        with: {name: ndk-proot, path: ndk, retention-days: 1}
+
+  run:
+    needs: ndk
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: ndk-proot, path: ndk}
+      - name: Try variants
+        run: |
+          set -u
+          sudo apt-get install -y -qq gcc clang make >/dev/null
+          chmod +x ndk/*
+          mkdir -p rootfs tmp
+          curl -fsSL https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz | tar -xz -C rootfs
+          bash apps/phone/android/tools/build_proot.sh gcc >/dev/null 2>&1
+          sed 's/-O2 -I\$TALLOC/-O2 -mbranch-protection=none -fno-stack-protector -fno-stack-clash-protection -I$TALLOC/' apps/phone/android/tools/build_proot.sh > nobp.sh
+          bash nobp.sh nobp >/dev/null 2>&1
+          bash apps/phone/android/tools/build_proot.sh clang clang >/dev/null 2>&1
+          report="kernel $(uname -r), page $(getconf PAGESIZE)"
+          try() { # label, engine dir, extra env, proot args...
+            label="$1"; dir="$2"; vars="$3"; shift 3
+            out=$(env $vars PROOT_LOADER="$PWD/$dir/libproot-loader.so" PROOT_TMP_DIR="$PWD/tmp" timeout 60 "$dir/libproot.so" "$@" -r "$PWD/rootfs" -b /dev -b /proc /bin/bash -c '/bin/echo works' 2>&1 | tail -2 | tr '\n' ' ')
+            report="$report%0A$label => $out"
+          }
+          for dir in gcc nobp clang ndk; do
+            try "$dir full" $dir A=1 --kill-on-exit --link2symlink --sysvipc -L -0
+            try "$dir plain" $dir A=1
+            try "$dir noseccomp" $dir PROOT_NO_SECCOMP=1 -0
+          done
+          trace=$(PROOT_LOADER="$PWD/gcc/libproot-loader.so" PROOT_TMP_DIR="$PWD/tmp" timeout 60 gcc/libproot.so -v 2 -r "$PWD/rootfs" /bin/true 2>&1 | grep -E "signal|execve|loader|SIG" | tail -12 | cut -c1-200 | awk '{printf "%s%%0A", $0}')
+          echo "::error title=variants::$report"
+          echo "::error title=trace::$trace"
+          echo "::error title=loader::$(readelf -lW gcc/libproot-loader.so | grep -E 'LOAD|Entry|GNU' | awk '{printf "%s%%0A", $0}')"
