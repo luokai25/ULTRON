@@ -133,6 +133,7 @@ def prootTargets = ["arm64-v8a": "aarch64-linux-android26-clang", "x86_64": "x86
 prootTargets.each { abi, compiler ->
     def task = tasks.register("buildProot_${abi.replace('-', '_')}", Exec) {
         def script = rootProject.file('tools/build_proot.sh')
+        inputs.file(rootProject.file('tools/proot-epoll-create.patch'))
         def output = file("$buildDir/ultronProot/$abi")
         inputs.file(script)
         outputs.dir(output)

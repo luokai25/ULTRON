@@ -36,7 +36,7 @@ bundled unmodified and keeps its own licence.
 
 ## proot and talloc
 
-The APK includes [proot](https://github.com/termux/proot) (GPL-2.0-or-later), built unmodified from a pinned commit as a separate program, and statically links [talloc](https://talloc.samba.org/) (LGPL-3.0-or-later). Sources and the exact build steps are in `apps/phone/android/tools/build_proot.sh`. 
+The APK includes [proot](https://github.com/termux/proot) (GPL-2.0-or-later), built from a pinned commit, with the small change in `apps/phone/android/tools/proot-epoll-create.patch`, as a separate program, and statically links [talloc](https://talloc.samba.org/) (LGPL-3.0-or-later). Sources and the exact build steps are in `apps/phone/android/tools/build_proot.sh`. 
 
 ## Built-in Ubuntu image
 

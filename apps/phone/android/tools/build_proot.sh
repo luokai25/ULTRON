@@ -9,7 +9,8 @@
 set -euo pipefail
 
 OUT="$(mkdir -p "$1" && cd "$1" && pwd)"
-CC_BIN="${2:-gcc}"
+# Clang by default, as the Android build uses: a GCC-built proot crashes every program on arm64.
+CC_BIN="${2:-clang}"
 STRIP_BIN="${3:-strip}"
 OBJCOPY_BIN="${4:-objcopy}"
 OBJDUMP_BIN="${5:-objdump}"
@@ -25,6 +26,8 @@ trap 'rm -rf "$WORK"' EXIT
 git init -q "$WORK/proot"
 git -C "$WORK/proot" fetch -q --depth 1 https://github.com/termux/proot.git "$PROOT_COMMIT"
 git -C "$WORK/proot" checkout -q --detach FETCH_HEAD
+# One small fix of our own: translate the epoll_create call that Android blocks on x86_64 (pandoc needs it).
+git -C "$WORK/proot" apply "$(cd "$(dirname "$0")" && pwd)/proot-epoll-create.patch"
 
 curl -fsSL --retry 3 -o "$WORK/talloc.tar.gz" "$TALLOC_URL"
 echo "$TALLOC_SHA256  $WORK/talloc.tar.gz" | sha256sum -c - >/dev/null
